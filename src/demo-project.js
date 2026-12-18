@@ -1,5 +1,11 @@
 // 设计者提供并验证的 555 LED 多谐振荡器，完整保留布局、布线和原理图。
-export default {
+import { validateProject } from "./core.js";
+
+export function demoProject() {
+  return validateProject(demoData);
+}
+
+const demoData = {
   "format": "FantasyPerf",
   "version": "1.1.0",
   "meta": {

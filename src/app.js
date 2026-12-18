@@ -38,7 +38,7 @@ import {
   editVertex,
   distanceToSegment,
   History,
-  demoProject,
+  MAX_OBJECTS, MAX_POINTS, MAX_PINS,
   validateProject,
   objectsCSV,
 } from "./core.js";
@@ -73,17 +73,21 @@ let project = newProject(),
   savedTimer,
   toastTimer,
   pendingFrame = false,
+  fitted = true,
+  referenceDirty = true,
   space = false,
   gesture = null,
   lastHit = null,
   panel = "properties",
-  lastSave = "",
+  lastSave = null,
+  dirty = false,
+  sceneCache = {},
   storageBlocked = false;
 const viewerQuery = new URLSearchParams(location.search).get("view") === "1";
-const mobileMedia = matchMedia(
-  "(max-width: 999px), (hover: none) and (pointer: coarse)",
-);
-let readOnly = viewerQuery || mobileMedia.matches;
+const touchOnly = matchMedia("(hover: none) and (pointer: coarse)");
+const finePointer = matchMedia("(any-pointer: fine)");
+const shouldView = () => viewerQuery || (touchOnly.matches && !finePointer.matches);
+let readOnly = shouldView();
 let desktopSession = null;
 document.documentElement.dataset.readonly = String(readOnly);
 let templates = [], importedComponents = [];
@@ -92,7 +96,7 @@ try {
   const raw = localStorage.getItem(STORE);
   if (raw) {
     project = validateProject(JSON.parse(raw));
-    lastSave = JSON.stringify(project);
+    lastSave = raw;
   }
 } catch (e) {
   storageBlocked = true;
@@ -104,6 +108,8 @@ try {
     100,
   );
 }
+// A file opened in a narrow viewer must never replace the editor's project.
+if (readOnly && !viewerQuery) desktopSession = { project, history };
 function readLegacyTemplates() {
   const snapshot = localStorage.getItem(TEMPLATES);
   const legacy = JSON.parse(snapshot || "[]");
@@ -148,15 +154,21 @@ const referenceLayer = createReferenceLayer($(".stage"), {
   commit,
   notify: toast,
   onVisibilityChange: () => refresh(),
-  onSelect: () => {
-    state.referenceSelected = true;
-    state.selected.clear();
-    panel = "properties";
-    refresh();
-  },
+  onSelect: selectReference,
 });
+function selectReference() {
+  resetInteraction();
+  state.tool = "select";
+  state.referenceSelected = true;
+  state.selected.clear();
+  panel = "properties";
+  refresh();
+}
 
 function toast(message) {
+  // A modal is in the browser top layer. Messages behind it are unreadable.
+  const host = modal.open ? modal : document.body;
+  if ($("#toast").parentNode !== host) host.append($("#toast"));
   $("#toast").textContent = message;
   $("#toast").classList.add("visible");
   clearTimeout(toastTimer);
@@ -167,30 +179,33 @@ function requestDraw() {
   pendingFrame = true;
   requestAnimationFrame(() => {
     pendingFrame = false;
-    drawScene(canvas, project, state);
-    referenceLayer.render(state.referenceSelected);
+    drawScene(canvas, project, state, { cache: sceneCache });
+    if (referenceDirty) {
+      referenceDirty = false;
+      referenceLayer.render(state.referenceSelected);
+    }
   });
 }
 function save() {
+  dirty = true;
   clearTimeout(savedTimer);
+  if (storageBlocked) return;
   $("#save-status").textContent = "保存中…";
   savedTimer = setTimeout(flushSave, 300);
 }
 function flushSave() {
-  if (readOnly) return;
+  if (readOnly || !dirty) return;
   clearTimeout(savedTimer);
-  if (gesture?.before) {
-    savedTimer = setTimeout(flushSave, 300);
-    return;
-  }
   if (storageBlocked) {
     $("#save-status").textContent = "原存档已保护 · 请导出";
     return;
   }
   try {
-    const serialized = JSON.stringify(project);
+    // Only committed state may reach storage, even during a drag or pagehide.
+    const serialized = JSON.stringify(gesture?.before ?? project);
     localStorage.setItem(STORE, serialized);
     lastSave = serialized;
+    dirty = false;
     $("#save-status").textContent = "已自动保存到本机";
   } catch {
     $("#save-status").textContent = "自动保存失败 · 请导出";
@@ -203,9 +218,17 @@ function changed(options) {
   refresh(options);
 }
 function commit(fn, options) {
-  if (readOnly) return;
-  const before = clone(project);
+  if (readOnly || gesture?.before) return false;
+  // Reference image data is immutable and can be much larger than the board.
+  const before = { ...clone({ ...project, reference: null }),
+    reference: project.reference && { ...project.reference } };
   fn();
+  if (project.objects.length > MAX_OBJECTS) {
+    project = before;
+    toast(`项目最多容纳 ${MAX_OBJECTS} 个对象`);
+    refresh();
+    return false;
+  }
   const conflict = !options?.allowConflicts && firstNewCollision(before, project, { includeHoles: false });
   if (conflict) {
     project = before;
@@ -213,8 +236,11 @@ function commit(fn, options) {
     refresh();
     return false;
   }
-  if (JSON.stringify(before) !== JSON.stringify(project)) {
-    history.push(before);
+  options?.onSuccess?.();
+  const comparable = (p) => JSON.stringify({ ...p,
+    reference: p.reference && { ...p.reference, dataUrl: undefined } });
+  if (before.reference?.dataUrl !== project.reference?.dataUrl || comparable(before) !== comparable(project)) {
+    history.pushSnapshot(before);
     changed(options);
   } else refresh(options);
   return true;
@@ -227,33 +253,35 @@ function nameNext(prefix) {
   while (project.objects.some((o) => o.name === prefix + n)) n++;
   return prefix + n;
 }
-function cancel() {
+function resetInteraction() {
+  state.hover = null;
+  $("#hole-position").textContent = "—";
+  lastHit = null;
   state.logicalStart = null;
   state.draft = null;
   state.placement = null;
   state.marquee = null;
   if (gesture?.before) project = gesture.before;
   gesture = null;
-  refresh();
 }
 function setTool(tool) {
-  if (readOnly) return;
+  if (readOnly || (state.tool === tool && (state.draft || state.logicalStart))) return;
   state.referenceSelected = false;
-  if (state.draft || state.placement) cancel();
-  state.logicalStart = null;
+  resetInteraction();
   state.tool = tool;
   if (tool === "component" || tool === "wire") panel = "properties";
   if (tool === "logic") state.showLogic = true;
   state.checkHighlight = [];
   state.selected.clear();
-  if ((tool === "wire" || tool === "component") && state.view !== "split")
+  if (tool === "wire" && state.view !== "split")
     state.view = "front";
-  if (tool === "component") libraryDialog();
+  if (tool === "component") return libraryDialog();
   refresh();
 }
 function setView(view) {
+  if (view === state.view) return;
   const logic = state.tool === "logic", start = state.logicalStart;
-  cancel();
+  resetInteraction();
   state.view = view;
   state.selected.clear();
   state.tool = logic ? "logic" : "select";
@@ -261,31 +289,36 @@ function setView(view) {
   fit();
   refresh();
 }
+// Fit the board or a check target into the largest clear area. Keep a
+// manually positioned reference in place, even when it cannot be avoided.
+function fitCamera(cols, rows) {
+  const { w, h } = viewsFor(canvas.clientWidth, canvas.clientHeight, state.view, readOnly)[0];
+  const scale = (width, height) => Math.min(
+    (width - (readOnly ? 56 : 100)) / (cols * CELL),
+    (height - (readOnly ? 100 : 160)) / (rows * CELL),
+  );
+  const ref = !readOnly && state.view !== "split" && referenceLayer.visibleBounds();
+  if (ref) {
+    const right = ref.x + ref.width, bottom = ref.y + ref.height;
+    const areas = [
+      { zoom: scale(w - right, h), panX: right / 2, panY: 0 },
+      { zoom: scale(ref.x, h), panX: (ref.x - w) / 2, panY: 0 },
+      { zoom: scale(w, h - bottom), panX: 0, panY: bottom / 2 },
+      { zoom: scale(w, ref.y), panX: 0, panY: (ref.y - h) / 2 },
+    ];
+    const best = areas.sort((a, b) => b.zoom - a.zoom)[0];
+    if (best.zoom >= 0.15) return { ...best, zoom: Math.min(best.zoom, 3) };
+  }
+  return { zoom: clamp(scale(w, h), 0.15, 3), panX: 0, panY: 0 };
+}
 function fit() {
-  const v = viewsFor(
-    canvas.clientWidth,
-    canvas.clientHeight,
-    state.view,
-    readOnly,
-  )[0];
-  const w = v.w,
-    h = v.h;
-  state.camera = {
-    zoom: clamp(
-      Math.min(
-        (w - (readOnly ? 56 : 100)) / ((project.board.cols + 1) * CELL),
-        (h - (readOnly ? 100 : 160)) / ((project.board.rows + 1) * CELL),
-      ),
-      0.15,
-      3,
-    ),
-    panX: 0,
-    panY: 0,
-  };
+  fitted = true;
+  state.camera = fitCamera(project.board.cols + 1, project.board.rows + 1);
   requestDraw();
   $("#zoom-label").textContent = Math.round(state.camera.zoom * 100) + "%";
 }
 function zoom(factor, anchor) {
+  fitted = false;
   const old = state.camera.zoom,
     next = clamp(old * factor, 0.15, 4);
   const v = viewAt(
@@ -302,27 +335,40 @@ function zoom(factor, anchor) {
   $("#zoom-label").textContent = Math.round(next * 100) + "%";
   requestDraw();
 }
+function markActive(button, active) {
+  button.classList.toggle("active", active);
+  button.setAttribute("aria-pressed", String(active));
+}
+$("#wire-mode").onchange = (e) => {
+  const first = state.draft?.points[0];
+  state.draft = first ? { type: "wire", points: [first], preview: [first], horizontal: true } : null;
+  state.wireMode = e.target.value;
+  requestDraw();
+  updateHint();
+  canvas.focus();
+};
 function refresh({ preserveInspector = false } = {}) {
-  $("#app-version").textContent = `v${APP_VERSION}`;
+  // Cached geometry survives hover, pan and zoom, never an edit.
+  sceneCache = {};
+  referenceDirty = true;
   state.readOnly = readOnly;
   $("#project-name").readOnly = readOnly;
   if (readOnly) $("#save-status").textContent = "只读查看";
-  $("#viewer-welcome").hidden = !readOnly || project.objects.length > 0;
+  $("#viewer-welcome").hidden = !readOnly || project.objects.length > 0 || !!project.reference;
   $('[data-action="viewer-reference"]').disabled = !project.reference;
   if (!project.reference) state.referenceSelected = false;
   $("#project-name").value = project.name;
   $("#summary").textContent =
     `${project.board.cols} × ${project.board.rows} 孔 · 2.54 mm`;
-  $$("[data-view]").forEach((b) =>
-    b.classList.toggle("active", b.dataset.view === state.view),
-  );
-  $$("[data-tool]").forEach((b) =>
-    b.classList.toggle("active", b.dataset.tool === state.tool),
-  );
+  $$("[data-view]").forEach((b) => markActive(b, b.dataset.view === state.view));
+  const tool = state.referenceSelected ? "reference"
+    : state.placement?.mounting === "smd" ? "smd" : state.tool;
+  $$(".tools > .tool").forEach((b) =>
+    markActive(b, (b.dataset.tool ?? b.dataset.action) === tool));
   $('[data-action="undo"]').disabled = !history.past.length;
   $('[data-action="redo"]').disabled = !history.future.length;
-  $("#view-label").textContent =
-    state.view === "split" ? "两面同步 · 左右镜像" : faceName(state.view);
+  $("#view-label").textContent = state.view === "split" ? "双面" : faceName(state.view);
+  $("#split-label").textContent = readOnly ? "上下核对" : "并排核对";
   $("#view-label").hidden = !readOnly;
   $("#status-face").textContent =
     state.view === "split"
@@ -330,29 +376,17 @@ function refresh({ preserveInspector = false } = {}) {
       : state.view === "front"
         ? "元件面"
         : "焊盘面";
-  $("#mode-options").innerHTML =
-    state.tool === "wire"
-      ? `<select id="wire-mode" aria-label="跳线模式"><option value="direct" ${state.wireMode === "direct" ? "selected" : ""}>直连跳线</option><option value="orthogonal" ${state.wireMode === "orthogonal" ? "selected" : ""}>直角跳线</option></select>`
-      : "";
-  $("#wire-mode")?.addEventListener("change", (e) => {
-    state.draft = null;
-    state.wireMode = e.target.value;
-    requestDraw();
-    updateHint();
-  });
-  $("#empty-tip").hidden =
-    readOnly ||
-    project.objects.length > 0 ||
-    !!project.reference ||
-    state.tool !== "select";
-  const declarations = declarationStatus(project);
-  $("#check-count").textContent = declarations.undeclared.length ? `${declarations.undeclared.length} 待声明` : "";
+  $("#wire-mode").hidden = state.tool !== "wire";
+  sceneCache.pins = terminals(project);
+  const declarations = declarationStatus(project, sceneCache.pins);
+  $("#check-count").textContent = declarations.undeclared.length || "";
+  $("#check-count").title = "待声明引脚";
   $("#wire-count").textContent = project.objects.filter(
     (o) => o.type === "wire",
   ).length;
   $("#selection-hint").textContent = state.selected.size
-    ? `已选 ${state.selected.size} 个对象 · 线路绑定孔位`
-    : "孔距 2.54 mm";
+    ? `已选 ${state.selected.size} 个对象`
+    : "";
   canvas.style.cursor = space
     ? "grab"
     : state.tool === "select"
@@ -364,21 +398,15 @@ function refresh({ preserveInspector = false } = {}) {
 }
 function updateHint() {
   if (readOnly) {
-    $("#status-hint").textContent = "只读 · 单指拖动 · 双指缩放 · 点击查看详情";
+    $("#status-hint").textContent = "";
     return;
   }
   const hints = {
-    select: "点击选择 · Shift 多选 · 拖动框选 · 空格拖动平移",
-    component:
-      state.placement?.mounting === "smd"
-        ? "点击相邻焊盘之间放置 · R 旋转 · 右键 / Esc 取消"
-        : "点击孔位放置 · R 旋转 · 右键 / Esc 取消",
-    logic: state.logicalStart ? "点击第二个引脚建立逻辑连接 · 可直接跨面选择 · Esc 取消" : "点击两个元件引脚声明同组 · 可直接选择另一面的引脚",
-    solder: "两面均可画锡线 · Tab 切换拐弯 · Enter 完成 · 右键退出",
-    wire:
-      state.wireMode === "direct"
-        ? "点击起点和终点 · 右键 / Esc 取消"
-        : "中间路径半格吸附，两端落在焊盘 · Tab 换向 · Enter / 双击完成",
+    select: "",
+    component: "R 旋转 · 右键取消",
+    logic: state.logicalStart ? "点击第二个引脚 · Esc 取消" : "选择起始引脚",
+    solder: "Tab 转向 · Enter 完成 · 右键取消",
+    wire: state.wireMode === "direct" ? "右键取消" : "Tab 转向 · Enter 完成 · 右键取消",
   };
   $("#status-hint").textContent = hints[state.tool];
 }
@@ -408,6 +436,9 @@ function bindNumber(id, fn) {
     fn(n);
   });
 }
+function boardSize({ cols, rows }) {
+  return `${((cols - 1) * PITCH).toFixed(2)} × ${((rows - 1) * PITCH).toFixed(2)} mm`;
+}
 function renderInspector() {
   if (readOnly) {
     renderViewerInspector();
@@ -415,16 +446,23 @@ function renderInspector() {
   }
   const root = $("#inspector-content"),
     selected = selectedObjects();
+  const context = JSON.stringify([panel, state.referenceSelected, selected[0]?.id, selected.length]);
+  if (context !== root.dataset.context) {
+    root.dataset.context = context;
+    root.scrollTop = 0;
+  }
   $$("[data-panel]").forEach((b) =>
-    b.classList.toggle("active", b.dataset.panel === panel),
+    markActive(b, b.dataset.panel === panel),
   );
   if (panel === "checks") { renderChecks(root); return; }
   if (panel === "wires") {
     const wires = project.objects.filter((o) => o.type === "wire");
-    root.innerHTML = `<h2 class="section-heading">裁线清单 <small>${wires.length} 根</small></h2><p class="muted">贴板路径 + 两端余量，单位 mm</p>${wires.length ? wires.map((o) => `<button class="wire-row" data-wire-id="${esc(o.id)}"><span class="wire-swatch" style="background:${o.color}"></span><span><strong>${esc(o.name)}</strong><small>${holeName(o.points[0])} → ${holeName(o.points.at(-1))}</small></span><span class="wire-length">${cutLength(o).toFixed(1)}</span></button>`).join("") : `<div class="empty-list">还没有跳线<br>选择左侧「跳线」连接两个孔位</div>`}${wires.length ? `<div class="data-row"><span>总裁线长度</span><strong>${wires.reduce((s, o) => s + cutLength(o), 0).toFixed(1)} mm</strong></div><button class="wide" data-action="csv">导出全部元件清单</button>` : ""}`;
+    root.innerHTML = `<h2 class="section-heading">裁线长度 <small>mm</small></h2>${wires.length ? wires.map((o) => `<button class="wire-row" data-wire-id="${esc(o.id)}"><span class="wire-swatch" style="background:${o.color}"></span><span><strong>${esc(o.name)}</strong><small>${holeName(o.points[0])} → ${holeName(o.points.at(-1))}</small></span><span class="wire-length">${cutLength(o).toFixed(1)}</span></button>`).join("") : `<div class="empty-list">暂无跳线</div>`}${wires.length ? `<div class="data-row"><span>总裁线长度</span><strong>${wires.reduce((s, o) => s + cutLength(o), 0).toFixed(1)} mm</strong></div><button class="wide" data-action="csv">导出全部元件清单</button>` : ""}`;
     root.querySelectorAll("[data-wire-id]").forEach(
       (b) =>
         (b.onclick = () => {
+          resetInteraction();
+          state.referenceSelected = false;
           state.selected = new Set([b.dataset.wireId]);
           state.view = state.view === "split" ? "split" : "front";
           state.tool = "select";
@@ -439,11 +477,11 @@ function renderInspector() {
     return;
   }
   if (selected.length > 1) {
-    root.innerHTML = `<h2 class="section-heading">已选 ${selected.length} 个对象</h2><div class="info-box">拖动选中对象可一起移动。元件与线路按相同孔距整体平移。</div><button class="wide" data-action="copy">复制所选</button><button class="wide danger" data-action="delete">删除所选</button>`;
+    root.innerHTML = `<h2 class="section-heading">已选 ${selected.length} 个对象</h2><button class="wide" data-action="copy">复制所选</button><button class="wide danger" data-action="delete">删除所选</button>`;
     return;
   }
   if (!selected.length) {
-    root.innerHTML = `<h2 class="section-heading">洞洞板 <small>独立焊盘</small></h2><div class="field-grid">${numberField("cols", "列数", project.board.cols, 2, 100)}${numberField("rows", "行数", project.board.rows, 2, 100)}</div><div class="info-box">${((project.board.cols - 1) * PITCH).toFixed(2)} × ${((project.board.rows - 1) * PITCH).toFixed(2)} mm<br>首末孔中心距 · 固定孔距 2.54 mm</div><hr class="rule"><h2 class="section-heading">视图显示</h2><label class="check"><input id="ghost" type="checkbox" ${state.showGhost ? "checked" : ""}>显示另一面参考</label><label class="check"><input id="labels" type="checkbox" ${state.showLabels ? "checked" : ""}>显示引脚标注</label><hr class="rule"><h2 class="section-heading">新跳线默认余量</h2><div class="field-grid">${numberField("default-start", "起点", project.defaults.start, 0, 1000, 0.1, "mm")}${numberField("default-end", "终点", project.defaults.end, 0, 1000, 0.1, "mm")}</div><p class="muted">仅应用于之后绘制的跳线，已绘制的跳线可单独修改。</p>${state.tool === "wire" ? `<h2 class="section-heading">跳线颜色</h2>${palette(state.wireColor)}` : ""}<hr class="rule"><div class="data-row"><span>元件 / 锡线 / 跳线</span><strong>${["component", "solder", "wire"].map((t) => project.objects.filter((o) => o.type === t).length).join(" / ")}</strong></div>`;
+    root.innerHTML = `<h2 class="section-heading">洞洞板 <small>独立焊盘</small></h2><div class="field-grid">${numberField("cols", "列数", project.board.cols, 2, 100)}${numberField("rows", "行数", project.board.rows, 2, 100)}</div><div class="data-row board-size"><span>首末孔距</span><strong>${boardSize(project.board)}</strong></div><hr class="rule"><h2 class="section-heading">显示</h2><label class="check"><input id="ghost" type="checkbox" ${state.showGhost ? "checked" : ""}>另一面参考</label><label class="check"><input id="labels" type="checkbox" ${state.showLabels ? "checked" : ""}>引脚标注</label><hr class="rule"><h2 class="section-heading">新跳线余量</h2><div class="field-grid">${numberField("default-start", "起点", project.defaults.start, 0, 1000, 0.1, "mm")}${numberField("default-end", "终点", project.defaults.end, 0, 1000, 0.1, "mm")}</div>${state.tool === "wire" ? `<h2 class="section-heading">跳线颜色</h2>${palette(state.wireColor)}` : ""}<hr class="rule"><div class="data-row"><span>元件 / 锡线 / 跳线</span><strong>${["component", "solder", "wire"].map((t) => project.objects.filter((o) => o.type === t).length).join(" / ")}</strong></div>`;
     for (const key of ["cols", "rows"])
       bindNumber("#" + key, (n) => {
         const board = { ...project.board, [key]: n };
@@ -452,13 +490,19 @@ function renderInspector() {
           renderInspector();
           return;
         }
-        commit(() => (project.board = board));
+        if (state.draft?.points.some((p) => !inBoard(p, board))) {
+          toast("未完成的线路超出新尺寸");
+          $("#" + key).value = project.board[key];
+          return;
+        }
+        commit(() => (project.board = board), { preserveInspector: true });
+        $(".board-size strong").textContent = boardSize(board);
         fit();
       });
     bindNumber("#default-start", (n) =>
-      commit(() => (project.defaults.start = n)),
+      commit(() => (project.defaults.start = n), { preserveInspector: true }),
     );
-    bindNumber("#default-end", (n) => commit(() => (project.defaults.end = n)));
+    bindNumber("#default-end", (n) => commit(() => (project.defaults.end = n), { preserveInspector: true }));
     $("#ghost").onchange = (e) => {
       state.showGhost = e.target.checked;
       requestDraw();
@@ -469,33 +513,37 @@ function renderInspector() {
     };
     if (state.placement || state.tool === "wire") {
       const ignored = state.placement?.ignoreCollision ?? state.wireIgnoreCollision;
-      root.insertAdjacentHTML("beforeend", `<label class="check"><input id="placement-ignore" type="checkbox" ${ignored ? "checked" : ""}>${state.placement ? "放置元件" : "新跳线"}忽略碰撞</label><p class="muted">仅豁免物理碰撞，实际连通关系仍参与校验。</p>`);
+      root.insertAdjacentHTML("beforeend", `<label class="check"><input id="placement-ignore" type="checkbox" ${ignored ? "checked" : ""}>${state.placement ? "放置元件" : "新跳线"}忽略碰撞</label>`);
       $("#placement-ignore").onchange = (e) => {
         if (state.placement) state.placement.ignoreCollision = e.target.checked;
         else state.wireIgnoreCollision = e.target.checked;
+        delete sceneCache.issues;
         requestDraw();
       };
     }
     bindPalette((color) => {
       state.wireColor = color;
       renderInspector();
+      requestDraw();
     });
     return;
   }
   const o = selected[0];
   root.innerHTML = `<h2 class="section-heading">${o.mounting === "smd" ? (o.kind === "resistor" ? "贴片电阻" : "贴片电容") : o.type === "component" ? "元件" : o.type === "wire" ? "跳线" : "锡线"}<small>${faceName(objectFace(o))}</small></h2>${field("object-name", "名称", o.name)}`;
-  $("#object-name").onchange = (e) =>
-    commit(() => (o.name = e.target.value.trim() || o.name));
+  $("#object-name").onchange = (e) => {
+    e.target.value = e.target.value.trim() || o.name;
+    commit(() => (o.name = e.target.value), { preserveInspector: true });
+  };
   if (o.mounting === "smd") {
     const pads = objectPoints(o);
     root.insertAdjacentHTML(
       "beforeend",
-      `<div class="info-box">0603 / 0805 贴片电阻、电容示意。跨接两个相邻焊盘，不区分封装尺寸。</div><div class="data-row"><span>焊盘位置</span><strong>${holeName(pads[0])} ↔ ${holeName(pads[1])}</strong></div><div class="data-row"><span>旋转</span><strong>${o.rotation}°</strong></div><div class="row-actions"><button data-action="rotate">↻ 旋转 90°</button><button data-action="edit-component">编辑元件</button></div><p class="muted">拖动焊盘端移动元件 · R 旋转；名称默认居中，可独立拖动并按半格吸附，可填写阻值或容值。</p><button class="wide" data-action="export-component">导出元件文件</button>`,
+      `<div class="data-row"><span>焊盘位置</span><strong>${holeName(pads[0])} ↔ ${holeName(pads[1])}</strong></div><div class="data-row"><span>旋转</span><strong>${o.rotation}°</strong></div><div class="row-actions"><button data-action="rotate">↻ 旋转 90°</button><button data-action="edit-component">编辑元件</button></div><button class="wide" data-action="export-component">导出元件文件</button>`,
     );
   } else if (o.type === "component") {
     root.insertAdjacentHTML(
       "beforeend",
-      `<div class="field-grid">${numberField("object-x", "列（从 1 起）", o.x + 1, 1, project.board.cols)}${numberField("object-y", "行", o.y + 1, 1, project.board.rows)}</div><div class="data-row"><span>基准孔 / 旋转</span><strong>${holeName(o)} / ${o.rotation}°</strong></div><div class="row-actions"><button data-action="rotate">↻ 旋转 90°</button><button data-action="edit-component">编辑引脚布局</button></div><hr class="rule"><h2 class="section-heading">引脚标注 <small>${o.pins.length} 脚</small></h2><div class="pin-list">${o.pins.map((p, i) => `<div class="pin-row"><span>${holeName(pinPosition(o, p))}</span><input aria-label="引脚 ${i + 1} 标注" data-pin="${i}" maxlength="100" value="${esc(p.label)}"></div>`).join("")}</div><p class="muted">拖动名称或引脚标注可调整位置，按半格吸附；仅选中元件时显示指示连线。</p><button class="wide" data-action="export-component">导出元件文件</button>`,
+      `<div class="field-grid">${numberField("object-x", "列", o.x + 1, 1, project.board.cols)}${numberField("object-y", "行", o.y + 1, 1, project.board.rows)}</div><div class="data-row"><span>基准孔 / 旋转</span><strong id="origin-rotation">${holeName(o)} / ${o.rotation}°</strong></div><div class="row-actions"><button data-action="rotate">↻ 旋转 90°</button><button data-action="edit-component">编辑引脚布局</button></div><hr class="rule"><h2 class="section-heading">引脚标注 <small>${o.pins.length} 脚</small></h2><div class="pin-list">${o.pins.map((p, i) => `<div class="pin-row"><span>${holeName(pinPosition(o, p))}</span><input aria-label="引脚 ${i + 1} 标注" data-pin="${i}" maxlength="100" value="${esc(p.label)}"></div>`).join("")}</div><button class="wide" data-action="export-component">导出元件文件</button>`,
     );
     for (const key of ["x", "y"])
       bindNumber("#object-" + key, (n) => {
@@ -505,13 +553,23 @@ function renderInspector() {
           renderInspector();
           return;
         }
-        commit(() => (o[key] = n - 1));
+        if (!commit(() => (o[key] = n - 1), { preserveInspector: true })) return;
+        $("#origin-rotation").textContent = `${holeName(o)} / ${o.rotation}°`;
+        root.querySelectorAll(".pin-row span").forEach((label, i) => {
+          label.textContent = holeName(pinPosition(o, o.pins[i]));
+          root.querySelector(`label[for="pin-intent-${i}"]`).textContent = pinCaption(o, i);
+        });
       });
     root.querySelectorAll("[data-pin]").forEach(
       (el) =>
         (el.onchange = (e) =>
           commit(
-            () => (o.pins[Number(el.dataset.pin)].label = e.target.value),
+            () => {
+              const index = Number(el.dataset.pin);
+              o.pins[index].label = e.target.value;
+              const label = root.querySelector(`label[for="pin-intent-${index}"]`);
+              label.textContent = pinCaption(o, index);
+            },
             // Keep the input nodes alive so scrolling and native focus navigation survive blur.
             { preserveInspector: true },
           )),
@@ -524,18 +582,18 @@ function renderInspector() {
     if (o.type === "wire") {
       root.insertAdjacentHTML(
         "beforeend",
-        `<div class="data-row"><span>模式</span><strong>${o.mode === "direct" ? "两孔直连" : "直角折线"}</strong></div><hr class="rule"><label for="wire-color">导线颜色</label><input type="color" id="wire-color" value="${o.color}">${palette(o.color)}<div class="field-grid">${numberField("allow-start", "起点余量", o.allowanceStart, 0, 1000, 0.1, "mm")}${numberField("allow-end", "终点余量", o.allowanceEnd, 0, 1000, 0.1, "mm")}</div><div class="metric"><label>建议裁线长度</label><strong>${cutLength(o).toFixed(1)}</strong><small>mm</small></div><p class="muted">按贴板中心线计算，未计入线径与弯折半径。</p>`,
+        `<div class="data-row"><span>模式</span><strong>${o.mode === "direct" ? "两孔直连" : "直角折线"}</strong></div><hr class="rule"><label for="wire-color">导线颜色</label><input type="color" id="wire-color" value="${o.color}">${palette(o.color)}<div class="field-grid">${numberField("allow-start", "起点余量", o.allowanceStart, 0, 1000, 0.1, "mm")}${numberField("allow-end", "终点余量", o.allowanceEnd, 0, 1000, 0.1, "mm")}</div><div class="metric" title="贴板路径 + 两端余量，未计入线径与弯折半径"><label>建议裁线长度</label><strong>${cutLength(o).toFixed(1)}</strong><small>mm</small></div>`,
       );
       $("#wire-color").onchange = (e) =>
         commit(() => (o.color = e.target.value));
       bindPalette((color) => commit(() => (o.color = color)));
-      bindNumber("#allow-start", (n) => commit(() => (o.allowanceStart = n)));
-      bindNumber("#allow-end", (n) => commit(() => (o.allowanceEnd = n)));
+      for (const [id, key] of [["#allow-start", "allowanceStart"], ["#allow-end", "allowanceEnd"]]) {
+        bindNumber(id, (n) => {
+          commit(() => (o[key] = n), { preserveInspector: true });
+          $(".metric strong").textContent = cutLength(o).toFixed(1);
+        });
+      }
     }
-    root.insertAdjacentHTML(
-      "beforeend",
-      '<p class="muted">拖动端点或折点调整路径；直角线路的相邻折点会同步调整以保持横竖。</p>',
-    );
   }
   if (o.type === "component" || o.type === "wire") renderDesignProperties(root, o);
   root.insertAdjacentHTML(
@@ -544,25 +602,45 @@ function renderInspector() {
   );
 }
 function palette(color) {
-  return `<div class="color-palette">${COLORS.map((c) => `<button aria-label="颜色 ${c}" data-color="${c}" class="${c === color ? "active" : ""}" style="background:${c}"></button>`).join("")}</div>`;
+  return `<div class="color-palette">${COLORS.map((c) => `<button aria-label="颜色 ${c}" data-color="${c}" aria-pressed="${c === color}" class="${c === color ? "active" : ""}" style="background:${c}"></button>`).join("")}</div>`;
 }
 function bindPalette(fn) {
   $$("[data-color]").forEach((b) => (b.onclick = () => fn(b.dataset.color)));
 }
 function dialog(title, body, footer = "") {
-  cancel();
+  resetInteraction();
+  if (state.tool === "component") state.tool = "select";
+  refresh();
   $("#modal-content").innerHTML =
-    `<div class="modal-head"><h2>${title}</h2><button data-close aria-label="关闭">×</button></div><div class="modal-body">${body}</div>${footer ? `<div class="modal-foot">${footer}</div>` : ""}`;
-  modal.oncancel = () => {
-    if (state.tool === "component") state.tool = "select";
-    state.placement = null;
-    refresh();
-  };
+    `<div class="modal-head"><h2 id="dialog-title">${title}</h2><button data-close aria-label="关闭">×</button></div><div class="modal-body">${body}</div>${footer ? `<div class="modal-foot">${footer}</div>` : ""}`;
   if (!modal.open) modal.showModal();
+  $("#modal-content [autofocus]")?.focus();
 }
 function closeDialog() {
   modal.close();
   canvas.focus();
+}
+async function loadDemo(button) {
+  button.disabled = true;
+  try {
+    const { demoProject } = await import("./demo-project.js");
+    return demoProject();
+  } catch {
+    toast("示例加载失败，请检查网络后重试");
+  } finally {
+    button.disabled = false;
+  }
+}
+function replaceProject(next, view) {
+  storageBlocked = false;
+  state.selected.clear();
+  state.referenceSelected = false;
+  state.tool = "select";
+  state.view = view;
+  panel = "properties";
+  commit(() => (project = next), { allowConflicts: true });
+  closeDialog();
+  fit();
 }
 function projectDialog(demo = false) {
   dialog(
@@ -570,10 +648,12 @@ function projectDialog(demo = false) {
     `${project.objects.length ? '<p class="muted">当前设计会被替换。可以撤销恢复，建议先导出项目留存。</p>' : ""}${demo ? '<div class="info-box">10 × 8 孔，已验证的 555 定时器 LED 多谐振荡器，含完整布局、布线及原理图参考。</div>' : `${field("new-name", "项目名称", "未命名项目")}<div class="field-grid">${numberField("new-cols", "列数", 30, 2, 100)}${numberField("new-rows", "行数", 20, 2, 100)}</div>`}<p class="form-error" id="dialog-error"></p>`,
     `<button data-close>取消</button><button id="create-project" class="primary">${demo ? "打开示例" : "创建洞洞板"}</button>`,
   );
-  $("#create-project").onclick = () => {
+  $("#create-project").onclick = async ({ currentTarget }) => {
     let next;
-    if (demo) next = demoProject();
-    else {
+    if (demo) {
+      next = await loadDemo(currentTarget);
+      if (!next || !modal.open || !currentTarget.isConnected || readOnly) return;
+    } else {
       const c = $("#new-cols"),
         r = $("#new-rows");
       if (!c.checkValidity() || !r.checkValidity() || !c.value || !r.value) {
@@ -586,20 +666,13 @@ function projectDialog(demo = false) {
         $("#new-name").value.trim() || "未命名项目",
       );
     }
-    storageBlocked = false;
-    commit(() => (project = next), { allowConflicts: true });
-    state.selected.clear();
-    state.tool = "select";
-    state.view = "front";
-    closeDialog();
-    fit();
-    refresh();
+    replaceProject(next, "front");
   };
 }
 function smdDialog(existing = null) {
   dialog(
     existing ? "编辑贴片元件" : "放置贴片元件",
-    `<label class="check"><input id="dialog-ignore-collision" type="checkbox" ${existing?.ignoreCollision ? "checked" : ""}>忽略碰撞</label><div class="field"><label for="smd-kind">元件类型</label><select id="smd-kind"><option value="resistor">贴片电阻</option><option value="capacitor">贴片电容</option></select></div>${field("smd-name", "名称 / 数值", existing?.name ?? nameNext("R"))}<div class="info-box">适用于 0603 / 0805 贴片电阻、电容的布线示意，无需选择封装。放置在焊盘面两个相邻焊盘之间。</div><p class="muted">点击两孔之间落位，按 R 旋转 90°。</p><p class="form-error" id="smd-error"></p>`,
+    `<label class="check"><input id="dialog-ignore-collision" type="checkbox" ${existing?.ignoreCollision ? "checked" : ""}>忽略碰撞</label><div class="field"><label for="smd-kind">元件类型</label><select id="smd-kind"><option value="resistor">贴片电阻</option><option value="capacitor">贴片电容</option></select></div>${field("smd-name", "名称 / 数值", existing?.name ?? nameNext("R"))}<p class="muted">0603 / 0805 · 相邻焊盘</p><p class="form-error" id="smd-error"></p>`,
     `<button data-close>取消</button><button id="place-smd" class="primary">${existing ? "保存修改" : "放到焊盘面"}</button>`,
   );
   $("#smd-kind").value = existing?.kind ?? "resistor";
@@ -687,8 +760,8 @@ function libraryDialog() {
   const categories = [...new Set(COMPONENT_LIBRARY.map((item) => item.category))];
   dialog(
     "元件",
-    `<p class="muted">通用排布不带引脚标注；常用元件按所列型号预置功能标注。按排布筛选，点击即可放置。</p><div class="field-grid"><div class="field"><label for="library-search">搜索元件</label><input id="library-search" type="search" placeholder="NE555、8 脚、运放、单排…"></div><div class="field"><label for="library-category">引脚排布</label><select id="library-category"><option value="">全部排布</option>${categories.map((category) => `<option>${esc(category)}</option>`).join("")}</select></div></div><div id="library-results" class="library-results"></div><div id="imported-components"></div>${templates.length ? `<section class="component-files"><h3>旧版浏览器模板</h3><p class="muted">发现 ${templates.length} 个旧模板。清除网站数据会丢失，请导出文件留存，导出后可手动删除这里的旧模板。</p><button id="export-legacy">导出全部旧模板</button><div class="template-list">${templates.map((t, i) => `<div class="template-row"><button data-legacy="${i}">${esc(t.name)} · ${t.pins.length} 脚 · 放置</button><button data-export-legacy="${i}">导出</button><button data-delete-legacy="${i}" aria-label="删除旧模板 ${esc(t.name)}">删除</button></div>`).join("")}</div></section>` : ""}<p class="muted component-file-note">选中板上元件可导出文件，之后在此导入复用。文件由你保管；导入列表仅在本次打开页面期间保留。</p>`,
-    '<button data-close>关闭</button><button id="import-components">导入元件</button><button id="library-custom" class="primary">自定义元件</button>',
+    `<div class="field-grid"><div class="field"><label for="library-search">搜索元件</label><input autofocus id="library-search" type="search" placeholder="NE555、8 脚、运放、单排…"></div><div class="field"><label for="library-category">引脚排布</label><select id="library-category"><option value="">全部排布</option>${categories.map((category) => `<option>${esc(category)}</option>`).join("")}</select></div></div><div id="library-results" class="library-results"></div><div id="imported-components"></div>${templates.length ? `<section class="component-files"><h3>旧版浏览器模板</h3><p class="muted">发现 ${templates.length} 个旧模板。清除网站数据会丢失，请导出文件留存，导出后可手动删除这里的旧模板。</p><button id="export-legacy">导出全部旧模板</button><div class="template-list">${templates.map((t, i) => `<div class="template-row"><button data-legacy="${i}">${esc(t.name)} · ${t.pins.length} 脚 · 放置</button><button data-export-legacy="${i}">导出</button><button data-delete-legacy="${i}" aria-label="删除旧模板 ${esc(t.name)}">删除</button></div>`).join("")}</div></section>` : ""}`,
+    '<button id="import-components">导入元件</button><button id="library-custom" class="primary">自定义元件</button>',
   );
   const render = () => {
     const query = $("#library-search").value.trim().toLowerCase().replace(/\s/g, ""),
@@ -697,11 +770,12 @@ function libraryDialog() {
       (item) => (!category || item.category === category) &&
         `${item.title} ${item.description} ${item.keywords ?? ""}`.toLowerCase().replace(/\s/g, "").includes(query),
     );
+    $("#library-results").scrollTop = 0;
     $("#library-results").innerHTML = items.length
       ? [["generic", "通用引脚排布 · 无标注"], ["named", "常用元件 · 型号预设"]]
           .map(([group, title]) => {
             const matches = items.filter((item) => item.group === group);
-            return matches.length ? `<h3 class="library-group-title">${title}</h3>${matches.map((item) => `<button class="library-item" data-library="${item.id}">${pinPreview(item.pins)}<strong>${esc(item.title)}</strong><small>${esc(item.description)}</small><span>放置 →</span></button>`).join("")}` : "";
+            return matches.length ? `<h3 class="library-group-title">${title}</h3>${matches.map((item) => `<button class="library-item" data-library="${item.id}">${pinPreview(item.pins)}<strong>${esc(item.title)}</strong><small>${esc(item.description.split(" · ").find((part) => part.includes("mm")) ?? "0603 / 0805")}</small></button>`).join("")}` : "";
           }).join("")
       : '<p class="empty-list">没有匹配项，可创建自定义元件。</p>';
     $$("[data-library]").forEach((button) => button.onclick = () => {
@@ -759,7 +833,7 @@ function renderViewerInspector() {
   const root = $("#inspector-content"),
     o = selectedObjects()[0];
   $$("[data-panel]").forEach((b) =>
-    b.classList.toggle("active", b.dataset.panel === panel),
+    markActive(b, b.dataset.panel === panel),
   );
   if (panel === "wires") {
     const wires = project.objects.filter((o) => o.type === "wire");
@@ -777,7 +851,7 @@ function renderViewerInspector() {
     return;
   }
   if (!o) {
-    root.innerHTML = `<h2 class="section-heading">${esc(project.name)}</h2><p class="muted">${project.board.cols} × ${project.board.rows} 孔 · 孔距 2.54 mm</p><p class="muted">单指拖动、双指缩放。点击元件或线路查看详情。</p><label class="check"><input id="viewer-ghost" type="checkbox" ${state.showGhost ? "checked" : ""}>显示另一面参考</label><label class="check"><input id="viewer-labels" type="checkbox" ${state.showLabels ? "checked" : ""}>显示引脚标注</label>`;
+    root.innerHTML = `<h2 class="section-heading">${esc(project.name)}</h2><p class="muted">${project.board.cols} × ${project.board.rows} 孔 · 孔距 2.54 mm</p><label class="check"><input id="viewer-ghost" type="checkbox" ${state.showGhost ? "checked" : ""}>另一面参考</label><label class="check"><input id="viewer-labels" type="checkbox" ${state.showLabels ? "checked" : ""}>引脚标注</label>`;
     $("#viewer-ghost").onchange = (e) => {
       state.showGhost = e.target.checked;
       requestDraw();
@@ -797,7 +871,7 @@ function renderViewerInspector() {
   else
     root.insertAdjacentHTML(
       "beforeend",
-      `<div class="data-row"><span>起点 → 终点</span><strong>${holeName(o.points[0])} → ${holeName(o.points.at(-1))}</strong></div><div class="data-row"><span>路径长度</span><strong>${lengthMM(o.points).toFixed(1)} mm</strong></div>${o.type === "wire" ? `<div class="data-row"><span>起点 / 终点余量</span><strong>${o.allowanceStart} / ${o.allowanceEnd} mm</strong></div><div class="metric"><label>建议裁线长度</label><strong>${cutLength(o).toFixed(1)}</strong><small>mm</small></div>` : ""}`,
+      `<div class="data-row"><span>起点 → 终点</span><strong>${holeName(o.points[0])} → ${holeName(o.points.at(-1))}</strong></div><div class="data-row"><span>路径长度</span><strong>${lengthMM(o.points).toFixed(1)} mm</strong></div>${o.type === "wire" ? `<div class="data-row"><span>起点 / 终点余量</span><strong>${o.allowanceStart} / ${o.allowanceEnd} mm</strong></div><div class="metric" title="贴板路径 + 两端余量，未计入线径与弯折半径"><label>建议裁线长度</label><strong>${cutLength(o).toFixed(1)}</strong><small>mm</small></div>` : ""}`,
     );
 }
 function viewerReference() {
@@ -816,19 +890,19 @@ function componentDialog(existing = null) {
   let custom = false;
   dialog(
     existing ? "编辑元件" : "自定义元件",
-    `<label class="check"><input id="dialog-ignore-collision" type="checkbox" ${existing?.ignoreCollision ? "checked" : ""}>忽略碰撞</label>${field("component-name", "元件名称", existing?.name ?? nameNext("U"))}<div class="field-grid"><div class="field"><label for="pin-kind">引脚布局</label><select id="pin-kind"><option value="double">双排引脚</option><option value="single">单排引脚</option><option value="custom">自定义孔位</option></select></div>${numberField("pin-count", "引脚总数", pins.length, 1, 64)}</div><div class="field-grid">${numberField("pin-spacing", "同排中心距（孔距）", 1, 1, 20)}${numberField("pin-gap", "两排之间空孔数", 2, 0, 29)}</div><p class="muted" id="pin-gap-help"></p><div id="component-pin-preview"></div><div id="custom-grid-wrap" hidden><label>点击添加 / 移除引脚（12 × 8 孔）</label><div class="custom-grid" id="custom-grid"></div></div><div class="field"><label for="pin-labels">引脚名称 · 每行一个，按引脚顺序填入</label><textarea id="pin-labels" rows="5" placeholder="VCC\nGND\nTX\nRX"></textarea></div><p class="muted" id="pin-summary"></p><p class="form-error" id="dialog-error"></p>`,
+    `<label class="check"><input id="dialog-ignore-collision" type="checkbox" ${existing?.ignoreCollision ? "checked" : ""}>忽略碰撞</label>${field("component-name", "元件名称", existing?.name ?? nameNext("U"))}<div class="field-grid"><div class="field"><label for="pin-kind">引脚布局</label><select id="pin-kind"><option value="double">双排引脚</option><option value="single">单排引脚</option><option value="custom">自定义孔位</option></select></div>${numberField("pin-count", "引脚总数", pins.length, 1, 64)}</div><div class="field-grid">${numberField("pin-spacing", "同排中心距（孔距）", 1, 1, 20)}${numberField("pin-gap", "两排之间空孔数", 2, 0, 29)}</div><p class="muted" id="pin-gap-help"></p><div id="component-pin-preview"></div><div id="custom-grid-wrap" hidden><label>自定义孔位</label><div class="custom-grid" id="custom-grid"></div></div><div class="field"><label for="pin-labels">引脚名称 · 每行一个</label><textarea id="pin-labels" rows="4" placeholder="VCC\nGND\nTX\nRX"></textarea></div><p class="muted" id="pin-summary"></p><p class="form-error" id="dialog-error"></p>`,
     `${existing ? "" : '<button id="back-components">返回元件</button>'}<button data-close>取消</button><button id="place-component" class="primary">${existing ? "保存修改" : "放到板上"}</button>`,
   );
   const update = () => {
     $("#pin-labels").value = pins.map((p) => p.label).join("\n");
     $("#component-pin-preview").innerHTML = pins.length ? pinPreview(pins) : "";
     $("#pin-gap-help").textContent = custom
-      ? "按实际孔位排列引脚。"
+      ? ""
       : $("#pin-kind").value === "double"
         ? `两排之间 ${$("#pin-gap").value} 个空孔；中心距 ${+$("#pin-gap").value + 1} 个孔距（${((+$("#pin-gap").value + 1) * PITCH).toFixed(2)} mm）。`
-        : "同排中心距 1 个孔距表示相邻孔位，2 个孔距表示中间隔 1 个空孔。";
+        : `中心距 ${(+$("#pin-spacing").value * PITCH).toFixed(2)} mm`;
     $("#pin-summary").textContent =
-      `${pins.length} 个引脚 · 标注可留空；双排顺序为左侧向下、右侧向上`;
+      `${pins.length} 脚${$("#pin-kind").value === "double" ? " · 左列 ↓　右列 ↑" : ""}`;
     if (custom) {
       $("#custom-grid").innerHTML = Array.from({ length: 96 }, (_, i) => {
         const x = i % 12,
@@ -915,6 +989,10 @@ function componentDialog(existing = null) {
       return;
     }
     syncLabels();
+    if (pins.length > MAX_PINS) {
+      $("#dialog-error").textContent = `元件最多包含 ${MAX_PINS} 个引脚`;
+      return;
+    }
     if (!pins.length) {
       $("#dialog-error").textContent = "至少需要一个引脚";
       return;
@@ -970,7 +1048,7 @@ function componentDialog(existing = null) {
 function exportDialog() {
   dialog(
     "导出设计",
-    `<p class="muted">项目文件保留全部可编辑数据；图片适合照图焊接。</p><div class="export-options"><button data-export="project">完整项目 <small>JSON · 格式 v${FORMAT_VERSION} · 生成工具 ${APP_VERSION}</small></button><button data-export="front">元件面 PNG <small>正面 · 元件与跳线</small></button><button data-export="back">焊盘面 PNG <small>背面 · 水平镜像，保留实际孔位编号</small></button><button data-export="split">并排 PNG <small>两面同步对照</small></button><button data-export="csv">全部元件 CSV 清单 <small>元件、引脚、跳线与裁线长度</small></button></div>`,
+    `<div class="export-options"><button data-export="project">完整项目 <small>JSON · 格式 v${FORMAT_VERSION} · 生成工具 ${APP_VERSION}</small></button><button data-export="front">元件面 PNG <small>正面 · 元件与跳线</small></button><button data-export="back">焊盘面 PNG <small>背面 · 水平镜像，保留实际孔位编号</small></button><button data-export="split">并排 PNG <small>两面同步对照</small></button><button data-export="csv">全部元件 CSV 清单 <small>元件、引脚、跳线与裁线长度</small></button></div>`,
   );
   $$("[data-export]").forEach(
     (b) =>
@@ -1063,12 +1141,13 @@ function helpDialog() {
       .map(([l, k]) => `<span>${l}</span><kbd>${k}</kbd>`)
       .join(
         "",
-      )}</div><hr class="rule"><p class="muted">线路绑定孔位。单独移动元件时，线路保持原位；一起框选则一起移动。选中线路后可拖动折点；直角跳线中间路径可半格吸附，首末端必须落在焊盘。名称默认居于元件中心，引脚标注默认居于引脚中心；拖动标注可调整位置，按半格吸附。右键取消当前工具并返回选择。重复点击重叠对象可轮换选择。</p><p class="muted">自动保存仅在当前浏览器生效，请定期导出完整项目。占孔冲突显示叉号与校验提示，不限制摆放；已启用的外壳检查会阻止新增外壳碰撞，跳线自动参与同面外壳检查。全部引脚声明连接组或 NC 后检查漏接和误短接；已实际连通的逻辑线自动隐藏。忽略碰撞只豁免物理检查。</p>`,
+      )}</div><hr class="rule"><p class="muted">线路绑定孔位。单独移动元件时，线路保持原位；一起框选则一起移动。选中线路后可拖动折点；直角跳线中间路径可半格吸附，首末端必须落在焊盘。名称默认居于元件中心，引脚标注默认居于引脚中心；拖动标注可调整位置，按半格吸附。右键取消当前工具并返回选择。重复点击重叠对象可轮换选择。</p><p class="muted">自动保存仅在当前浏览器生效，请定期导出完整项目。占孔冲突显示叉号与校验提示，不限制摆放；已启用的外壳检查会阻止新增外壳碰撞，跳线自动参与同面外壳检查。已声明的连接组和 NC 会即时校验；已实际连通的逻辑线自动隐藏。忽略碰撞只豁免物理检查。</p>`,
     '<button class="primary" data-close>开始设计</button>',
   );
 }
 function rotate() {
   if (state.placement) {
+    delete sceneCache.issues;
     const before = clone(state.placement);
     state.placement.rotation = (state.placement.rotation + 90) % 360;
     const d = constrainedDelta([state.placement], 0, 0, project.board);
@@ -1103,9 +1182,8 @@ function remove() {
       (project.objects = project.objects.filter(
         (o) => !state.selected.has(o.id),
       )),
+    { onSuccess: () => state.selected.clear() },
   );
-  state.selected.clear();
-  refresh();
 }
 function copy() {
   clipboard = clone(selectedObjects());
@@ -1120,31 +1198,31 @@ function paste() {
     toast("复制对象放不进当前板尺寸");
     return;
   }
-  objects.forEach((o) => {
+  const names = new Set(project.objects.map((o) => o.name)), next = { W: 1, T: 1 };
+  for (const o of objects) {
     o.id = uid();
-    if (o.type === "component") o.pins.forEach((p) => { delete p.net; if (p.id) p.id = uid(); });
-    o.name =
-      o.type === "component" ? o.name : nameNext(o.type === "wire" ? "W" : "T"); // reserve unique line names across the batch
-    if (o.type !== "component") {
-      let n = 1,
-        prefix = o.type === "wire" ? "W" : "T";
-      while (
-        project.objects.some((p) => p.name === prefix + n) ||
-        objects.some((p) => p !== o && p.name === prefix + n)
-      )
-        n++;
-      o.name = prefix + n;
+    if (o.type === "component") {
+      for (const pin of o.pins) { delete pin.net; if (pin.id) pin.id = uid(); }
+    } else {
+      const prefix = o.type === "wire" ? "W" : "T";
+      while (names.has(prefix + next[prefix])) next[prefix]++;
+      o.name = prefix + next[prefix]++;
     }
+  }
+  commit(() => project.objects.push(...objects), {
+    onSuccess() {
+      resetInteraction();
+      state.referenceSelected = false;
+      panel = "properties";
+      state.selected = new Set(objects.map((o) => o.id));
+      state.tool = "select";
+      state.view = new Set(objects.map(objectFace)).size > 1 ? "split" : objectFace(objects[0]);
+    },
   });
-  if (!commit(() => project.objects.push(...objects))) return;
-  state.selected = new Set(objects.map((o) => o.id));
-  state.tool = "select";
-  if (new Set(objects.map((o) => objectFace(o))).size > 1) state.view = "split";
-  else state.view = objectFace(objects[0]);
-  refresh();
 }
 function undo(redo = false) {
-  cancel();
+  resetInteraction();
+  if (state.tool === "component") state.tool = "select";
   const next = redo ? history.redo(project) : history.undo(project);
   if (next) {
     project = next;
@@ -1153,8 +1231,11 @@ function undo(redo = false) {
   } else refresh();
 }
 const actions = {
-  "viewer-demo": () => {
-    project = demoProject();
+  "viewer-demo": async () => {
+    const owner = project;
+    const next = await loadDemo($('[data-action="viewer-demo"]'));
+    if (!next || !readOnly || owner !== project) return;
+    project = next;
     state.selected.clear();
     fit();
     refresh();
@@ -1174,12 +1255,8 @@ const actions = {
 
   smd: () => smdDialog(),
   reference: () => {
-    if (project.reference) {
-      state.referenceSelected = true;
-      state.selected.clear();
-      panel = "properties";
-      refresh();
-    } else referenceLayer.choose();
+    if (project.reference) selectReference();
+    else referenceLayer.choose();
   },
   new: () => projectDialog(),
   demo: () => projectDialog(true),
@@ -1232,8 +1309,6 @@ document.addEventListener("click", (e) => {
     return;
   if (b.hasAttribute("data-close")) {
     closeDialog();
-    if (state.tool === "component" && !state.placement) state.tool = "select";
-    refresh();
   } else if (b.dataset.action) actions[b.dataset.action]?.();
   else if (b.dataset.tool) setTool(b.dataset.tool);
   else if (b.dataset.view) setView(b.dataset.view);
@@ -1263,7 +1338,7 @@ $("#component-file-input").onchange = async (e) => {
   } catch (error) { toast(`元件导入失败：${error.message}`); }
 };
 $("#file-input").onchange = async (e) => {
-  const f = e.target.files[0];
+  const f = e.target.files[0], viewer = readOnly;
   e.target.value = "";
   if (!f) return;
   if (f.size > 5 * 1024 * 1024) {
@@ -1272,6 +1347,7 @@ $("#file-input").onchange = async (e) => {
   }
   try {
     const raw = JSON.parse(await f.text());
+    if (readOnly !== viewer) return;
     // 旧格式文件（含早期的整数版本号）在校验时自动升级为当前版本。
     const imported = validateProject(raw);
     const from = parseVersion(raw.version);
@@ -1299,13 +1375,7 @@ $("#file-input").onchange = async (e) => {
       '<button data-close>取消</button><button id="confirm-import" class="primary">打开项目</button>',
     );
     $("#confirm-import").onclick = () => {
-      storageBlocked = false;
-      commit(() => (project = imported), { allowConflicts: true });
-      state.selected.clear();
-      state.tool = "select";
-      closeDialog();
-      fit();
-      refresh();
+      replaceProject(imported, state.view);
       toast(upgraded ? `项目已完整恢复 · ${upgraded}` : "项目已完整恢复");
     };
   } catch (error) {
@@ -1336,7 +1406,7 @@ function pointerGrid(p, v, half = false) {
 function usesHalfGrid() {
   if (state.draft?.type === "wire" && state.wireMode === "orthogonal") return true;
   if (gesture?.kind !== "vertex") return false;
-  const o = gesture.before.objects.find((o) => o.id === gesture.id);
+  const o = gesture.original;
   return o.type === "wire" && o.mode === "orthogonal" && gesture.index > 0 && gesture.index < o.points.length - 1;
 }
 function activeOn(o, face) {
@@ -1367,7 +1437,8 @@ function startLabelDrag(o, label, p, v) {
     view: v,
     position: fromScreen({ x: label.box.tx, y: label.box.ty }, project.board, v, state.camera, false),
     origin: label.index === null ? label.box.origin : pinPosition(o, o.pins[label.index]),
-    before: clone(project),
+    before: project,
+    original: o,
   };
 }
 function hitObjects(p, v) {
@@ -1381,7 +1452,7 @@ function hitObjects(p, v) {
         return (
           (grid.x >= b.minX - 0.35 &&
             grid.x <= b.maxX + 0.35 &&
-            grid.y >= b.minY - 0.95 &&
+            grid.y >= b.minY - 0.35 &&
             grid.y <= b.maxY + 0.35) ||
           !!labelAt(o, p, v)
         );
@@ -1390,7 +1461,8 @@ function hitObjects(p, v) {
         (pt, i) => i > 0 && distanceToSegment(grid, o.points[i - 1], pt) < tol,
       );
     })
-    .reverse();
+    .reverse()
+    .sort((a, b) => Number(a.type === "solder") - Number(b.type === "solder"));
 }
 function draftPreview(p) {
   if (!state.draft) return;
@@ -1406,6 +1478,10 @@ function finishDraft() {
   if (!state.draft) return;
   const d = state.draft,
     points = cleanPath(d.points);
+  if (points.length > MAX_POINTS) {
+    toast(`线路最多包含 ${MAX_POINTS} 个路径点`);
+    return;
+  }
   if (points.length < 2 || lengthMM(points) === 0) {
     toast("请至少指定两个不同的孔位");
     return;
@@ -1428,7 +1504,12 @@ function finishDraft() {
       allowanceEnd: project.defaults.end,
       ignoreCollision: state.wireIgnoreCollision,
     });
-  if (!commit(() => project.objects.push(o))) {
+  if (!commit(() => project.objects.push(o), {
+    onSuccess() {
+      state.draft = null;
+      state.selected = new Set([o.id]);
+    },
+  })) {
     if (d.type === "wire" && state.wireMode === "direct") {
       d.points = d.points.slice(0, 1);
       d.preview = d.points;
@@ -1436,12 +1517,9 @@ function finishDraft() {
     }
     return;
   }
-  state.draft = null;
-  state.selected = new Set([o.id]);
-  refresh();
 }
 canvas.addEventListener("pointerdown", (e) => {
-  if (readOnly) return;
+  if (readOnly || !e.isPrimary || gesture) return;
   if (e.button !== 0 && e.button !== 1) return;
   state.referenceSelected = false;
   canvas.focus();
@@ -1479,11 +1557,13 @@ canvas.addEventListener("pointerdown", (e) => {
       toast("元件超出板边界，请移动到板内");
       return;
     }
-    if (!commit(() => project.objects.push(o))) return;
-    state.placement = null;
-    state.selected = new Set([o.id]);
-    state.tool = "select";
-    refresh();
+    commit(() => project.objects.push(o), {
+      onSuccess() {
+        state.placement = null;
+        state.selected = new Set([o.id]);
+        state.tool = "select";
+      },
+    });
     return;
   }
   if (state.tool === "logic") { pickLogicalPin(p, v); return; }
@@ -1517,18 +1597,23 @@ canvas.addEventListener("pointerdown", (e) => {
     return;
   }
   if (state.tool !== "select") return;
+  state.checkHighlight = [];
   // Selected handles get priority over objects underneath.
-  for (const o of selectedObjects().filter((o) => activeOn(o, v.face))) {
-    if (o.type === "component" && !e.shiftKey) {
+  const handle = !e.shiftKey && state.selected.size === 1 && selectedObjects()[0];
+  if (handle && activeOn(handle, v.face)) {
+    const o = handle;
+    if (o.type === "component") {
       const label = labelAt(o, p, v);
       if (label) {
         startLabelDrag(o, label, p, v);
         return;
       }
-    } else if (o.type !== "component") {
-      const i = o.points.findIndex((pt) => {
+    } else {
+      let i = -1, nearest = 9;
+      o.points.forEach((pt, index) => {
         const q = toScreen(pt, project.board, v, state.camera);
-        return Math.hypot(q.x - p.x, q.y - p.y) < 9;
+        const distance = Math.hypot(q.x - p.x, q.y - p.y);
+        if (distance < nearest) { i = index; nearest = distance; }
       });
       if (i >= 0) {
         gesture = {
@@ -1537,7 +1622,8 @@ canvas.addEventListener("pointerdown", (e) => {
           index: i,
           start: p,
           view: v,
-          before: clone(project),
+          before: project,
+          original: o,
         };
         return;
       }
@@ -1565,10 +1651,11 @@ canvas.addEventListener("pointerdown", (e) => {
       start: p,
       grid,
       view: v,
-      before: clone(project),
+      before: project,
+      originals: selectedObjects(),
       ids: new Set(state.selected),
     };
-    const label = !e.shiftKey && labelAt(hit, p, v);
+    const label = !e.shiftKey && state.selected.size === 1 && labelAt(hit, p, v);
     if (label) startLabelDrag(hit, label, p, v);
     panel = "properties";
     refresh();
@@ -1584,36 +1671,46 @@ canvas.addEventListener("pointerdown", (e) => {
     refresh();
   }
 });
+// Drag previews copy only the touched objects. The original board remains
+// available for cancellation and is detached once when added to history.
+function previewEdit(d, update) {
+  const objects = d.before.objects.map((o) =>
+    (d.ids ? d.ids.has(o.id) : o === d.original) ? update({ ...o }) : o);
+  project = { ...d.before, objects };
+  sceneCache = {};
+}
 canvas.addEventListener("pointermove", (e) => {
-  if (readOnly) return;
+  if (readOnly || !e.isPrimary) return;
   const p = eventPoint(e),
     v = gesture?.view ?? viewAt(p),
     g = pointerGrid(p, v, usesHalfGrid());
-  state.hover = state.tool === "logic" ? logicalPinAt(project, p, v, state.camera)?.point ?? null
+  const hover = state.tool === "logic"
+    ? logicalPinAt(project, p, v, state.camera, sceneCache.pins)?.point ?? null
     : inBoard(g, project.board) ? g : null;
-  $("#hole-position").textContent = state.hover ? holeName(state.hover) : "—";
+  const moved = hover && state.hover ? !same(hover, state.hover) : hover !== state.hover;
+  if (moved) {
+    state.hover = hover;
+    $("#hole-position").textContent = hover ? holeName(hover) : "—";
+  }
+  if (!moved && !gesture && !state.placement) return;
   if (gesture) {
     const d = gesture;
     if (d.kind === "pan") {
+      fitted = false;
       state.camera.panX = d.camera.panX + p.x - d.start.x;
       state.camera.panY = d.camera.panY + p.y - d.start.y;
     } else if (d.kind === "move") {
-      const original = d.before.objects.filter((o) => d.ids.has(o.id)),
-        delta = constrainedDelta(
-          original,
-          g.x - d.grid.x,
-          g.y - d.grid.y,
-          project.board,
-        );
-      project = clone(d.before);
-      moveObjects(
-        project.objects.filter((o) => d.ids.has(o.id)),
-        delta.x,
-        delta.y,
-      );
-      $("#status-hint").textContent = "线路保持原位；一起框选可一起移动";
+      const delta = constrainedDelta(d.originals, g.x - d.grid.x, g.y - d.grid.y, project.board);
+      if (d.delta && same(d.delta, delta)) return;
+      d.delta = delta;
+      if (!delta.x && !delta.y) {
+        project = d.before;
+        sceneCache = {};
+      } else previewEdit(d, (o) => moveObjects([o], delta.x, delta.y)[0]);
     } else if (d.kind === "vertex") {
-      const original = d.before.objects.find((o) => o.id === d.id);
+      if (d.grid && same(d.grid, g)) return;
+      d.grid = g;
+      const original = d.original;
       const target = {
         x: clamp(g.x, 0, project.board.cols - 1),
         y: clamp(g.y, 0, project.board.rows - 1),
@@ -1626,25 +1723,31 @@ canvas.addEventListener("pointermove", (e) => {
         original.type === "wire" && original.mode === "orthogonal",
       );
       if (points.every((p) => inBoard(p, project.board))) {
-        project = clone(d.before);
-        project.objects.find((o) => o.id === d.id).points = points;
+        previewEdit(d, (o) => ({ ...o, points }));
       }
     } else if (d.kind === "label") {
-      project = clone(d.before);
       if (Math.hypot(p.x - d.start.x, p.y - d.start.y) < 3) {
+        project = d.before;
+        sceneCache = {};
+        d.snap = null;
         requestDraw();
         return;
       }
-      const o = project.objects.find((o) => o.id === d.id),
-        target = d.index === null ? o : o.pins[d.index],
-        prefix = d.index === null ? "name" : "label",
-        s = CELL * state.camera.zoom;
+      const s = CELL * state.camera.zoom;
       // Snap the text anchor to the board's half-hole grid in either face.
       const x = Math.round((d.position.x +
         ((p.x - d.start.x) / s) * (v.face === "back" ? -1 : 1)) * 2) / 2;
       const y = Math.round((d.position.y + (p.y - d.start.y) / s) * 2) / 2;
-      target[prefix + "Dx"] = clamp(x - d.origin.x, -100, 100);
-      target[prefix + "Dy"] = clamp(y - d.origin.y, -100, 100);
+      if (d.snap && same(d.snap, { x, y })) return;
+      d.snap = { x, y };
+      previewEdit(d, (o) => {
+        if (d.index !== null) o.pins = o.pins.map((pin, i) => i === d.index ? { ...pin } : pin);
+        const target = d.index === null ? o : o.pins[d.index];
+        const prefix = d.index === null ? "name" : "label";
+        target[prefix + "Dx"] = clamp(x - d.origin.x, -100, 100);
+        target[prefix + "Dy"] = clamp(y - d.origin.y, -100, 100);
+        return o;
+      });
     } else if (d.kind === "marquee") {
       state.marquee.end = p;
       const left = Math.min(d.start.x, p.x),
@@ -1652,24 +1755,13 @@ canvas.addEventListener("pointermove", (e) => {
         top = Math.min(d.start.y, p.y),
         bottom = Math.max(d.start.y, p.y);
       state.selected = new Set(d.append);
+      const views = viewsFor(canvas.clientWidth, canvas.clientHeight, state.view);
       for (const o of project.objects) {
-        const inside = viewsFor(
-          canvas.clientWidth,
-          canvas.clientHeight,
-          state.view,
-        )
-          .filter((view) => activeOn(o, view.face))
-          .some((view) =>
-            objectPoints(o)
-              .map((pt) => toScreen(pt, project.board, view, state.camera))
-              .every(
-                (pt) =>
-                  pt.x >= left &&
-                  pt.x <= right &&
-                  pt.y >= top &&
-                  pt.y <= bottom,
-              ),
-          );
+        const inside = views.some((view) => activeOn(o, view.face) &&
+          objectPoints(o).every((pt) => {
+            const { x, y } = toScreen(pt, project.board, view, state.camera);
+            return x >= left && x <= right && y >= top && y <= bottom;
+          }));
         if (inside) state.selected.add(o.id);
       }
     }
@@ -1686,10 +1778,15 @@ canvas.addEventListener("pointermove", (e) => {
               state.placement.rotation,
             )
           : g;
+      if (!moved && same(state.placement, target)) return;
+      delete sceneCache.issues;
       state.placement.x = target.x;
       state.placement.y = target.y;
     }
-    if (state.draft && state.hover) draftPreview(g);
+    if (state.draft) {
+      if (state.hover) draftPreview(g);
+      else state.draft.preview = state.draft.points;
+    }
   }
   requestDraw();
 });
@@ -1698,16 +1795,32 @@ function endGesture() {
   const d = gesture;
   gesture = null;
   state.marquee = null;
-  if (d.before && JSON.stringify(project) !== JSON.stringify(d.before)) {
+  if (d.before && project === d.before) {
+    updateHint();
+    requestDraw();
+    return;
+  }
+  if (d.before) {
     if (d.kind === "vertex") {
       const o = project.objects.find((o) => o.id === d.id);
       o.points = cleanPath(o.points);
+      if (o.points.length > MAX_POINTS) {
+        project = d.before;
+        toast(`线路最多包含 ${MAX_POINTS} 个路径点`);
+        refresh();
+        return;
+      }
       if (o.points.length < 2 || lengthMM(o.points) === 0) {
         project = d.before;
         toast("线路不能缩成单点");
         refresh();
         return;
       }
+    }
+    if (d.original && JSON.stringify(d.original) === JSON.stringify(project.objects.find((o) => o.id === d.id))) {
+      project = d.before;
+      refresh();
+      return;
     }
     const conflict = firstNewCollision(d.before, project, { includeHoles: false });
     if (conflict) {
@@ -1723,15 +1836,20 @@ function endGesture() {
   refresh();
 }
 canvas.addEventListener("pointerup", endGesture);
-canvas.addEventListener("pointercancel", () => {
-  if (gesture?.before) project = gesture.before;
+function cancelGesture() {
+  if (!gesture) return;
+  if (gesture.before) project = gesture.before;
+  if (gesture.kind === "marquee") state.selected = gesture.append;
   gesture = null;
   state.marquee = null;
   refresh();
-});
+}
+canvas.addEventListener("pointercancel", cancelGesture);
+canvas.addEventListener("lostpointercapture", cancelGesture);
 canvas.addEventListener("pointerleave", () => {
   if (!gesture) {
     state.hover = null;
+    if (state.draft) state.draft.preview = state.draft.points;
     $("#hole-position").textContent = "—";
     requestDraw();
   }
@@ -1760,29 +1878,28 @@ $(".stage").addEventListener("contextmenu", (e) => {
   e.preventDefault();
   if (readOnly) return;
   state.tool = "select";
-  cancel();
+  resetInteraction();
+  refresh();
   canvas.focus();
 });
 document.addEventListener("keydown", (e) => {
   const editable = e.target.closest("input,textarea,select,[contenteditable]");
-  if (modal.open || editable) return;
+  if (modal.open || e.isComposing) return;
+  if (editable) {
+    if (e.key === "Enter" && editable.matches('input:not([type="checkbox"],[type="color"])')) {
+      e.preventDefault();
+      canvas.focus();
+    }
+    return;
+  }
+  if (gesture && e.key !== "Escape") {
+    e.preventDefault();
+    return;
+  }
   if (readOnly) {
     if (e.key === "Escape")
       document.body.classList.remove("viewer-details-open");
-    if (e.key.toLowerCase() === "f") fit();
-    if (
-      [
-        "Delete",
-        "Backspace",
-        "ArrowLeft",
-        "ArrowRight",
-        "ArrowUp",
-        "ArrowDown",
-      ].includes(e.key) ||
-      e.ctrlKey ||
-      e.metaKey
-    )
-      e.preventDefault();
+    if (e.key.toLowerCase() === "f" && !e.ctrlKey && !e.metaKey) fit();
     return;
   }
   const cmd = e.metaKey || e.ctrlKey,
@@ -1795,20 +1912,23 @@ document.addEventListener("keydown", (e) => {
     else if (k === "v") paste();
     else
       download(
-        JSON.stringify(project, null, 2),
+        JSON.stringify(exportedProject(), null, 2),
         "application/json",
         ".fantasyperf.json",
       );
     return;
   }
   if (e.key === " ") {
+    if (e.target.closest("button") && e.target.matches(":focus-visible")) return;
     e.preventDefault();
     space = true;
     canvas.style.cursor = "grab";
     return;
   }
   if (e.key === "Escape") {
-    cancel();
+    resetInteraction();
+    state.checkHighlight = [];
+    state.referenceSelected = false;
     state.tool = "select";
     state.selected.clear();
     refresh();
@@ -1819,7 +1939,7 @@ document.addEventListener("keydown", (e) => {
     finishDraft();
     return;
   }
-  if (e.key === "Tab" && state.draft) {
+  if (e.key === "Tab" && state.draft && (state.draft.type === "solder" || state.wireMode === "orthogonal")) {
     e.preventDefault();
     state.draft.horizontal = !state.draft.horizontal;
     if (state.hover) draftPreview(state.hover);
@@ -1855,7 +1975,7 @@ document.addEventListener("keydown", (e) => {
   if (k === "r") rotate();
   else if (k === "f") fit();
   else if (k === "v") setTool("select");
-  else if (k === "c") setTool("component");
+  else if (k === "c") { e.preventDefault(); setTool("component"); }
   else if (k === "s") setTool("solder");
   else if (k === "w") setTool("wire");
   else if (k === "l") setTool("logic");
@@ -1868,13 +1988,15 @@ document.addEventListener("keyup", (e) => {
 });
 window.addEventListener("blur", () => {
   space = false;
-  if (gesture) endGesture();
+  if (gesture) cancelGesture();
+  else canvas.style.cursor = state.tool === "select" ? "default" : "crosshair";
 });
-window.addEventListener("beforeunload", () => {
-  if (!gesture && JSON.stringify(project) !== lastSave) flushSave();
+window.addEventListener("pagehide", flushSave);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) flushSave();
 });
 window.addEventListener("storage", (e) => {
-  if (e.key === STORE && e.newValue !== lastSave) {
+  if ((e.key === STORE || e.key === null) && e.newValue !== lastSave) {
     storageBlocked = true;
     clearTimeout(savedTimer);
     $("#save-status").textContent = "其他窗口已修改 · 请导出";
@@ -1882,10 +2004,7 @@ window.addEventListener("storage", (e) => {
   }
 });
 modal.addEventListener("close", () => {
-  if (state.tool === "component" && !state.placement) {
-    state.tool = "select";
-    refresh();
-  }
+  if (!modal.open && modal.contains($("#toast"))) document.body.append($("#toast"));
 });
 window.addEventListener("fantasyperf-theme-change", requestDraw);
 window.addEventListener("fantasyperf-theme-storage-error", () =>
@@ -1896,6 +2015,7 @@ const resetViewerGestures = installViewerGestures(canvas, {
   point: eventPoint,
   zoom,
   pan: (dx, dy) => {
+    fitted = false;
     state.camera.panX += dx;
     state.camera.panY += dy;
   },
@@ -1908,11 +2028,11 @@ const resetViewerGestures = installViewerGestures(canvas, {
     document.body.classList.toggle("viewer-details-open", !!hit);
   },
 });
-mobileMedia.addEventListener("change", () => {
-  const next = viewerQuery || mobileMedia.matches;
+function updateInputMode() {
+  const next = shouldView();
   if (next === readOnly) return;
   if (next) {
-    cancel();
+    resetInteraction();
     closeDialog();
     flushSave();
     desktopSession = { project, history };
@@ -1924,39 +2044,54 @@ mobileMedia.addEventListener("change", () => {
   readOnly = next;
   document.documentElement.dataset.readonly = String(readOnly);
   state.selected.clear();
+  state.referenceSelected = false;
+  state.checkHighlight = [];
+  panel = "properties";
   state.tool = "select";
+  if (!readOnly) $("#save-status").textContent = storageBlocked ? "原存档已保护 · 请导出"
+    : dirty ? "自动保存失败 · 请导出" : lastSave ? "已自动保存到本机" : "本机自动保存";
   state.draft = null;
   state.placement = null;
   resetViewerGestures();
   document.body.classList.remove("viewer-details-open");
   refresh();
   requestAnimationFrame(fit);
-});
+}
+touchOnly.addEventListener("change", updateInputMode);
+finePointer.addEventListener("change", updateInputMode);
 new ResizeObserver(() => {
-  requestDraw();
-  if (readOnly) fit();
+  referenceDirty = true;
+  if (fitted) fit();
+  else requestDraw();
 }).observe(canvas);
-if (lastSave) $("#save-status").textContent = "已自动保存到本机";
+$("#app-version").textContent = `v${APP_VERSION}`;
+if (storageBlocked) $("#save-status").textContent = "原存档已保护 · 请导出";
+else if (lastSave) $("#save-status").textContent = "已自动保存到本机";
 refresh();
 requestAnimationFrame(fit);
 
 function nextNetName() {
-  const names = new Set(terminals(project).map((t) => t.pin.net));
+  const names = new Set((sceneCache.pins ?? terminals(project)).map((t) => t.pin.net));
   let n = 1;
   while (names.has(`N${n}`)) n++;
   return `N${n}`;
 }
+function pinCaption(o, i) {
+  const pin = o.pins[i];
+  return `${i + 1} · ${holeName(pinPosition(o, pin))}${pin.label ? " · " + pin.label : ""}`;
+}
 function renderDesignProperties(root, o) {
-  root.insertAdjacentHTML("beforeend", `<hr class="rule"><h2 class="section-heading">物理碰撞</h2><label class="check"><input id="ignore-collision" type="checkbox" ${o.ignoreCollision ? "checked" : ""}>忽略碰撞</label><p class="muted">特殊安装可豁免此对象的物理碰撞；电气连接检查仍然生效。</p>`);
+  root.insertAdjacentHTML("beforeend", `<hr class="rule"><h2 class="section-heading">物理碰撞</h2><label class="check"><input id="ignore-collision" type="checkbox" ${o.ignoreCollision ? "checked" : ""}>忽略碰撞</label>`);
   $("#ignore-collision").onchange = (e) => commit(() => { o.ignoreCollision = e.target.checked; }, { allowConflicts: true });
   if (o.type !== "component") return;
   const shell = o.shell ?? defaultShell(o);
-  root.insertAdjacentHTML("beforeend", `<label class="check"><input id="shell-enabled" type="checkbox" ${o.shell?.enabled ? "checked" : ""}>开启外壳碰撞</label><p class="muted">边界相对元件基准孔，单位为孔距；随元件旋转。同面已启用外壳检查重叠，元件面自动检查跳线，焊盘面检查锡线穿过外壳。</p>${o.shell?.enabled ? `<div class="field-grid">${numberField("shell-x", "外壳左边界", shell.x, -100, 100, 0.05)}${numberField("shell-y", "外壳上边界", shell.y, -100, 100, 0.05)}${numberField("shell-w", "外壳宽度", shell.w, 0.1, 200, 0.05)}${numberField("shell-h", "外壳高度", shell.h, 0.1, 200, 0.05)}</div>` : ""}`);
+  root.insertAdjacentHTML("beforeend", `<label class="check"><input id="shell-enabled" type="checkbox" ${o.shell?.enabled ? "checked" : ""}>开启外壳碰撞</label>${o.shell?.enabled ? `<div class="data-row">相对基准孔 · 单位为孔距</div><div class="field-grid">${numberField("shell-x", "外壳左边界", shell.x, -100, 100, 0.05)}${numberField("shell-y", "外壳上边界", shell.y, -100, 100, 0.05)}${numberField("shell-w", "外壳宽度", shell.w, 0.1, 200, 0.05)}${numberField("shell-h", "外壳高度", shell.h, 0.1, 200, 0.05)}</div>` : ""}`);
   $("#shell-enabled").onchange = (e) => commit(() => { o.shell = { ...shell, enabled: e.target.checked }; }, { allowConflicts: true });
   for (const key of ["x", "y", "w", "h"])
-    bindNumber(`#shell-${key}`, (n) => commit(() => { o.shell[key] = n; }, { allowConflicts: true }));
-  const names = [...new Set(terminals(project).map((t) => t.pin.net).filter(Boolean))];
-  root.insertAdjacentHTML("beforeend", `<hr class="rule"><h2 class="section-heading">逻辑关系 <small>${o.pins.length} 脚</small></h2><p class="muted">同组必须相连，不同组必须隔离。NC 不得连接其他引脚。全部引脚明确后，校验页自动检查连接。</p><datalist id="net-names">${names.map((name) => `<option value="${esc(name)}"></option>`).join("")}</datalist><div class="intent-list">${o.pins.map((pin, i) => `<div class="intent-row"><label for="pin-intent-${i}">${i + 1} · ${holeName(pinPosition(o, pin))}${pin.label ? ` · ${esc(pin.label)}` : ""}</label><div class="field-grid"><select id="pin-intent-${i}" aria-label="引脚 ${i + 1} 逻辑状态"><option value="unknown" ${!pin.net && !pin.nc ? "selected" : ""}>未声明</option><option value="net" ${pin.net ? "selected" : ""}>连接组</option><option value="nc" ${pin.nc ? "selected" : ""}>NC · 不连接</option></select><input id="pin-net-${i}" aria-label="引脚 ${i + 1} 连接组" maxlength="80" list="net-names" value="${esc(pin.net ?? "")}" placeholder="如 VCC、N1" ${pin.net ? "" : "disabled"}></div></div>`).join("")}</div><button class="wide" data-tool="logic">在画布上声明逻辑连接 · L</button>`);
+    bindNumber(`#shell-${key}`, (n) => commit(() => { o.shell[key] = n; }, { allowConflicts: true, preserveInspector: true }));
+  const netOptions = () => [...new Set((sceneCache.pins ??= terminals(project)).map((t) => t.pin.net).filter(Boolean))]
+    .map((name) => `<option value="${esc(name)}"></option>`).join("");
+  root.insertAdjacentHTML("beforeend", `<hr class="rule"><h2 class="section-heading">逻辑关系 <small>${o.pins.length} 脚</small></h2><datalist id="net-names">${netOptions()}</datalist><div class="intent-list">${o.pins.map((pin, i) => `<div class="intent-row"><label for="pin-intent-${i}">${esc(pinCaption(o, i))}</label><div class="field-grid"><select id="pin-intent-${i}" aria-label="引脚 ${i + 1} 逻辑状态"><option value="unknown" ${!pin.net && !pin.nc ? "selected" : ""}>未声明</option><option value="net" ${pin.net ? "selected" : ""}>连接组</option><option value="nc" ${pin.nc ? "selected" : ""}>NC · 不连接</option></select><input id="pin-net-${i}" aria-label="引脚 ${i + 1} 连接组" maxlength="80" list="net-names" value="${esc(pin.net ?? "")}" placeholder="如 VCC、N1" ${pin.net ? "" : "disabled"}></div></div>`).join("")}</div><button class="wide" data-tool="logic">画布连线 · L</button>`);
   o.pins.forEach((pin, i) => {
     const select = $(`#pin-intent-${i}`), input = $(`#pin-net-${i}`);
     select.onchange = () => {
@@ -1967,6 +2102,7 @@ function renderDesignProperties(root, o) {
         if (mode === "net") pin.net = net;
         if (mode === "nc") pin.nc = true;
       }, { preserveInspector: true });
+      $("#net-names").innerHTML = netOptions();
       input.disabled = mode !== "net";
       input.value = mode === "net" ? net : "";
     };
@@ -1974,18 +2110,23 @@ function renderDesignProperties(root, o) {
       const value = input.value.trim();
       if (!value) { toast("连接组名称不能为空；不再分组时请选择未声明或 NC"); input.value = pin.net ?? ""; return; }
       commit(() => { pin.net = value; pin.id ??= uid(); delete pin.nc; }, { preserveInspector: true });
+      input.value = value;
+      $("#net-names").innerHTML = netOptions();
     };
   });
 }
 function renderChecks(root) {
-  const physical = collisionIssues(project), result = analyzeConnections(project);
+  const physical = collisionIssues(project), result = analyzeConnections(project, sceneCache.pins);
+  if (!state.placement) sceneCache.issues = physical;
   const entries = [...physical, ...result.errors, ...result.warnings];
   const ignored = project.objects.filter((o) => o.ignoreCollision);
-  const status = !result.total ? "添加元件并声明引脚逻辑关系后，可检查连通性。"
-    : !result.enabled ? `连通性检查未开启：尚有 ${result.undeclared.length} / ${result.total} 个引脚未声明。`
-      : result.errors.length ? `连通性检查：${result.errors.length} 个错误，${result.warnings.length} 个警告。`
-        : `已声明的连接规则全部通过${result.warnings.length ? `，另有 ${result.warnings.length} 个警告` : ""}。`;
-  root.innerHTML = `<h2 class="section-heading">设计校验</h2><div class="info-box" id="connection-status">${status}</div><p class="muted">${physical.length ? `${physical.length >= 200 ? "至少 " : ""}${physical.length} 个物理冲突` : "物理碰撞检查通过"}。警告不影响连接规则通过；外壳尺寸由你核对。</p><label class="check"><input id="show-logic" type="checkbox" ${state.showLogic ? "checked" : ""}>显示逻辑连接与 NC</label><p class="muted" id="ignored-collision-list">${ignored.length ? `忽略碰撞：${ignored.map((o) => esc(o.name)).join("、")}` : "没有对象忽略碰撞"}。</p>${!result.enabled && result.undeclared.length ? `<h3 class="section-heading">待声明引脚</h3>${result.undeclared.slice(0, 100).map((t, i) => `<button class="check-issue" data-undeclared="${i}">${esc(t.object.name)} · 第 ${t.index + 1} 脚 · ${holeName(t.point)}${t.pin.label ? ` · ${esc(t.pin.label)}` : ""}</button>`).join("")}${result.undeclared.length > 100 ? '<p class="muted">仅列出前 100 个，声明后列表继续更新。</p>' : ""}` : ""}<div id="check-issues">${entries.slice(0, 200).map((entry, i) => `<button class="check-issue ${entry.severity}" data-check-issue="${i}"><strong>${entry.severity === "warning" ? "警告" : "错误"}</strong> ${esc(entry.message)}</button>`).join("")}</div>${entries.length >= 200 ? '<p class="muted">最多显示 200 个问题，请先处理当前列表。</p>' : ""}<p class="muted">点击问题定位对象。逻辑线表示连接意图，不是实际导线，也不进入布线 PNG。</p>`;
+  const counts = `${result.errors.length} 个错误 · ${result.warnings.length} 个警告`;
+  const status = !result.total ? "暂无引脚"
+    : !result.enabled ? "连通性检查未开启"
+    : !result.complete ? `已校验 ${result.total - result.undeclared.length} / ${result.total} 个引脚 · ${counts}`
+    : result.errors.length ? counts
+    : `连接规则全部通过${result.warnings.length ? ` · ${result.warnings.length} 个警告` : ""}`;
+  root.innerHTML = `<h2 class="section-heading">设计校验</h2><div class="info-box" id="connection-status">${status}</div><p class="muted">${physical.length ? `${physical.length >= 200 ? "至少 " : ""}${physical.length} 个物理冲突` : "物理碰撞检查通过"}</p><label class="check"><input id="show-logic" type="checkbox" ${state.showLogic ? "checked" : ""}>显示逻辑连接与 NC</label><p class="muted" id="ignored-collision-list">${ignored.length ? `忽略碰撞：${ignored.map((o) => esc(o.name)).join("、")}` : ""}</p><div id="check-issues">${entries.slice(0, 200).map((entry, i) => `<button class="check-issue ${entry.severity}" data-check-issue="${i}"><strong>${entry.severity === "warning" ? "警告" : "错误"}</strong> ${esc(entry.message)}</button>`).join("")}</div>${entries.length >= 200 ? '<p class="muted">最多显示 200 个问题，请先处理当前列表。</p>' : ""}${result.undeclared.length ? `<h3 class="section-heading">待声明引脚 · ${result.undeclared.length}</h3>${result.undeclared.slice(0, 100).map((t, i) => `<button class="check-issue" data-undeclared="${i}">${esc(t.object.name)} · 第 ${t.index + 1} 脚 · ${holeName(t.point)}${t.pin.label ? ` · ${esc(t.pin.label)}` : ""}</button>`).join("")}${result.undeclared.length > 100 ? '<p class="muted">仅列出前 100 个，声明后列表继续更新。</p>' : ""}` : ""}`;
   $("#show-logic").onchange = (e) => { state.showLogic = e.target.checked; requestDraw(); };
   root.querySelectorAll("[data-check-issue]").forEach((button) => button.onclick = () => focusCheck(entries[+button.dataset.checkIssue]));
   root.querySelectorAll("[data-undeclared]").forEach((button) => {
@@ -1997,6 +2138,8 @@ function renderChecks(root) {
   });
 }
 function focusCheck(issue) {
+  fitted = false;
+  resetInteraction();
   state.selected = new Set(issue.ids);
   state.checkHighlight = issue.points;
   state.referenceSelected = false;
@@ -2004,17 +2147,16 @@ function focusCheck(issue) {
   const objects = selectedObjects(), faces = new Set(objects.map(objectFace));
   state.view = faces.size > 1 ? "split" : objectFace(objects[0]);
   panel = "properties";
-  const b = bounds(objects), view = viewsFor(canvas.clientWidth, canvas.clientHeight, state.view)[0];
-  const zoom = clamp(Math.min((view.w - 100) / ((b.maxX - b.minX + 4) * CELL),
-    (view.h - 160) / ((b.maxY - b.minY + 4) * CELL)), 0.15, 3);
-  state.camera = { zoom,
-    panX: ((project.board.cols - 1) / 2 - (b.minX + b.maxX) / 2) * CELL * zoom * (state.view === "back" ? -1 : 1),
-    panY: ((project.board.rows - 1) / 2 - (b.minY + b.maxY) / 2) * CELL * zoom };
+  const b = bounds(objects);
+  state.camera = fitCamera(b.maxX - b.minX + 4, b.maxY - b.minY + 4);
+  const { zoom } = state.camera;
+  state.camera.panX += (project.board.cols - 1 - b.minX - b.maxX) / 2 * CELL * zoom * (state.view === "back" ? -1 : 1);
+  state.camera.panY += (project.board.rows - 1 - b.minY - b.maxY) / 2 * CELL * zoom;
   $("#zoom-label").textContent = Math.round(zoom * 100) + "%";
   refresh();
 }
 function pickLogicalPin(point, view) {
-  const target = logicalPinAt(project, point, view, state.camera);
+  const target = logicalPinAt(project, point, view, state.camera, sceneCache.pins);
   if (!target) { toast("请点击元件引脚，逻辑连接不绑定空焊盘或跳线端点"); return; }
   if (target.pin.nc) { toast("该引脚已声明 NC，请先在属性中取消 NC"); return; }
   if (!state.logicalStart) {
@@ -2031,8 +2173,6 @@ function pickLogicalPin(point, view) {
     if (merged && merged !== net)
       terminals(project).filter((t) => t.pin.net === merged).forEach((t) => { t.pin.net = net; });
     for (const pin of [source, target.pin]) { pin.id ??= uid(); pin.net = net; delete pin.nc; }
-  });
-  state.logicalStart = null;
-  refresh();
-  toast(`已声明连接组「${net}」，请通过锡线或跳线实现实际连接`);
+  }, { onSuccess: () => { state.logicalStart = null; } });
+  toast(`连接组 · ${net}`);
 }

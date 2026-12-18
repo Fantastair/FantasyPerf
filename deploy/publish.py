@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""Poll GitHub main and publish only its completed, successful push CI.
-
-Never executes repository code. The static build contract remains
-index.html + src/ + LICENSE (scripts/build.mjs).
-"""
+"""Publish verified CI bundles without building or executing repository code."""
 import fcntl
+import hashlib
 import io
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
-import shutil
+import stat
 import subprocess
-import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 
+REPO_ID = 1392055593
+LIMIT = 32 * 1024 * 1024
 API = "https://api.github.com"
 REPO = "Fantastair/FantasyPerf"
 ROOT = Path(os.environ.get("FANTASYPERF_ROOT", "/srv/fantasyperf"))
@@ -28,23 +28,59 @@ REQUIRED_JOBS = {"checks", "verify"} | {
 }
 
 
-def get(path, raw=False):
-    headers = {"User-Agent": "FantasyPerf-deploy", "Accept": "application/vnd.github+json",
-               "X-GitHub-Api-Version": "2022-11-28"}
-    if raw:
-        # Public archive download deliberately carries no API credential.
-        url = f"https://codeload.github.com/{REPO}/tar.gz/{path}"
-        headers = {"User-Agent": "FantasyPerf-deploy"}
-    else:
-        url = f"{API}/repos/{REPO}/{path}"
-        if TOKEN.is_file():
-            headers["Authorization"] = "Bearer " + TOKEN.read_text().strip()
-    request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read(32 * 1024 * 1024 + 1)
-    if len(data) > 32 * 1024 * 1024:
-        raise ValueError("Response exceeds 32 MiB")
-    return data if raw else json.loads(data)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+HTTP = urllib.request.build_opener(NoRedirect())
+
+
+def read(request, limit=LIMIT, timeout=60):
+    with HTTP.open(request, timeout=timeout) as response:
+        if response.status != 200:
+            raise ValueError("Unexpected HTTP status")
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Response exceeds limit")
+    return data
+
+
+def api(path):
+    request = urllib.request.Request(f"{API}/repos/{REPO}/{path}", headers={
+        "User-Agent": "FantasyPerf-deploy", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"})
+    request.add_unredirected_header("Authorization", "Bearer " + TOKEN.read_text().strip())
+    return read(request)
+
+
+def get(path):
+    return json.loads(api(path))
+
+
+def download(bundle):
+    try:
+        data = api(f"actions/artifacts/{bundle['artifact']}/zip")
+    except urllib.error.HTTPError as error:
+        if error.code != 302:
+            raise
+        location = error.headers.get("Location", "")
+        error.close()
+        url = urllib.parse.urlsplit(location)
+        if (url.scheme != "https" or url.username is not None or url.port not in (None, 443)
+                or url.fragment or not url.hostname or not url.hostname.endswith(
+                    (".blob.core.windows.net", ".actions.githubusercontent.com", ".objects.githubusercontent.com"))):
+            raise ValueError("Unexpected artifact redirect")
+        # The signed URL needs neither the API token nor any further redirects.
+        try:
+            data = read(urllib.request.Request(location, headers={"User-Agent": "FantasyPerf-deploy"}))
+        except Exception:
+            # Never include the signed query in a traceback or the service log.
+            raise ValueError("Signed artifact download failed") from None
+    if (len(data) != bundle["size"] or
+            "sha256:" + hashlib.sha256(data).hexdigest() != bundle["digest"]):
+        raise ValueError("Artifact size or SHA-256 mismatch")
+    return data
 
 
 def head():
@@ -62,56 +98,108 @@ def head():
     return match.group(1)
 
 
+def positive(number):
+    return type(number) is int and number > 0
+
+
 def eligible(sha):
-    """Require the newest matching push run and every matrix job to succeed."""
-    runs = get(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=100")
-    runs = [r for r in runs["workflow_runs"] if
+    """Resolve a specific bundle from the newest successful main push run."""
+    page = get(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=100")
+    if page["total_count"] != len(page["workflow_runs"]):
+        return None
+    runs = [r for r in page["workflow_runs"] if
             r["head_sha"] == sha and r["event"] == "push" and
             r["head_branch"] == "main" and
             r["path"].split("@", 1)[0] == ".github/workflows/ci.yml" and
-            r.get("head_repository", {}).get("full_name", "").lower() == REPO.lower()]
+            r.get("repository", {}).get("id") == REPO_ID and
+            r.get("head_repository", {}).get("id") == REPO_ID and
+            r["head_repository"]["full_name"].lower() == REPO.lower()]
     if not runs:
-        return False
+        return None
     run = max(runs, key=lambda r: r["id"])
-    if run.get("status") != "completed" or run.get("conclusion") != "success":
-        return False
-    # filter=latest includes successful jobs retained when rerunning failed jobs.
-    jobs = get(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
-    names = {j["name"] for j in jobs}
-    return REQUIRED_JOBS <= names and all(
-        j.get("status") == "completed" and j.get("conclusion") == "success"
-        and j.get("head_sha") == sha for j in jobs
-    )
+    run_id, attempt = run["id"], run["run_attempt"]
+    if (not positive(run_id) or not positive(attempt) or
+            run.get("status") != "completed" or run.get("conclusion") != "success"):
+        return None
+    # A retry of failed shards can retain checks from an earlier attempt.
+    page = get(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")
+    jobs = page["jobs"]
+    if (page["total_count"] != len(jobs) or len(jobs) != len(REQUIRED_JOBS)
+            or {j["name"] for j in jobs} != REQUIRED_JOBS or not all(
+                j.get("status") == "completed" and j.get("conclusion") == "success"
+                and j.get("head_sha") == sha and j.get("run_id") == run_id
+                and positive(j.get("run_attempt")) and j["run_attempt"] <= attempt for j in jobs)):
+        return None
+    build = next(j["run_attempt"] for j in jobs if j["name"] == "checks")
+    name = f"fantasyperf-dist-{sha}-{run_id}-{build}"
+    page = get(f"actions/runs/{run_id}/artifacts?name={name}&per_page=100")
+    if page["total_count"] != 1 or len(page["artifacts"]) != 1:
+        return None
+    artifact = page["artifacts"][0]
+    origin = artifact.get("workflow_run") or {}
+    if (artifact.get("name") != name or artifact.get("expired") is not False
+            or not positive(artifact.get("id")) or not positive(artifact.get("size_in_bytes"))
+            or artifact["size_in_bytes"] > LIMIT
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact.get("digest") or "")
+            or origin.get("id") != run_id or origin.get("head_sha") != sha
+            or origin.get("head_branch") != "main" or origin.get("repository_id") != REPO_ID
+            or origin.get("head_repository_id") != REPO_ID):
+        return None
+    return dict(commit=sha, run=run_id, attempt=attempt, build_attempt=build,
+                artifact=artifact["id"], size=artifact["size_in_bytes"], digest=artifact["digest"])
 
 
 def extract_static(data, destination):
+    required = {"index.html", "LICENSE", "src/app.js", "src/theme.js", "src/style.css"}
+    parts = {"chunk", "demo-project"}
+    files = {}
     total = 0
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-        for member in archive:
-            path = PurePosixPath(member.name)
-            if path.is_absolute() or ".." in path.parts:
-                raise ValueError("Unsafe archive path")
-            # GitHub archives contain one top-level repository directory.
-            relative = PurePosixPath(*path.parts[1:])
-            if not relative.parts:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        seen = set()
+        for item in archive.infolist():
+            name = item.filename
+            mode = stat.S_IFMT(item.external_attr >> 16)
+            if item.orig_filename != name or name in seen:
+                raise ValueError("Invalid or duplicate entry")
+            seen.add(name)
+            if name == "src/" and not item.file_size and mode in (0, stat.S_IFDIR):
                 continue
-            if str(relative) not in ("index.html", "LICENSE") and relative.parts[0] != "src":
-                continue
-            if member.isdir():
-                continue
-            if not member.isfile():
-                raise ValueError("Static files must not be links or special files")
-            total += member.size
-            if total > 32 * 1024 * 1024:
-                raise ValueError("Static site exceeds 32 MiB")
-            output = destination.joinpath(*relative.parts)
-            output.parent.mkdir(parents=True, exist_ok=True)
-            with archive.extractfile(member) as source, output.open("wb") as target:
-                shutil.copyfileobj(source, target)
-            output.chmod(0o644)
-    for required in ("index.html", "LICENSE", "src/app.js", "src/style.css"):
-        if not (destination / required).is_file():
-            raise ValueError(f"Missing required file: {required}")
+            if mode not in (0, stat.S_IFREG) or item.file_size <= 0:
+                raise ValueError("Expected a nonempty regular file")
+            if name in required:
+                required.remove(name)
+            else:
+                match = re.fullmatch(r"src/(chunk|demo-project)-[A-Z0-9]{8}\.js", name)
+                if not match or match[1] not in parts:
+                    raise ValueError("Unexpected bundle entry")
+                parts.remove(match[1])
+            total += item.file_size
+            if total > LIMIT:
+                raise ValueError("Static site exceeds limit")
+            content = archive.read(item)
+            if len(content) != item.file_size:
+                raise ValueError("Truncated file")
+            files[name] = content
+    if required or parts:
+        raise ValueError("Incomplete bundle")
+    for name in files:
+        if name.startswith("src/"):
+            entry = "src/app.js" if name.startswith(("src/chunk-", "src/demo-project-")) else "index.html"
+            path = name if entry == "index.html" else name[4:]
+            if ("./" + path).encode() not in files[entry]:
+                raise ValueError("Missing asset reference")
+    (destination / "src").mkdir(mode=0o755)
+    for name, content in files.items():
+        with (destination / name).open("xb") as output:
+            output.write(content)
+    return files
+
+
+def check_http(files):
+    for name, content in files.items():
+        path = "" if name == "index.html" else name
+        if read(f"http://127.0.0.1:4096/{path}", len(content), 10) != content:
+            raise ValueError(f"HTTP deployment check failed for {name}")
 
 
 def publish():
@@ -122,42 +210,36 @@ def publish():
         releases = ROOT / "releases"
         releases.mkdir(exist_ok=True)
         current = ROOT / "current"
-        target = releases / sha
-        if current.is_symlink() and current.resolve() == target:
+        previous = current.resolve() if current.is_symlink() else None
+        if previous and previous.parent == releases.resolve() and previous.name.split("-", 1)[0] == sha:
             return
         retry = ROOT / ".ci-retry.json"
         if retry.exists():
             state = json.loads(retry.read_text())
             if state.get("sha") == sha and time.time() < state.get("after", 0):
                 return
-        # Pending/failed CI is checked at most every two minutes (public API quota).
         retry.write_text(json.dumps({"sha": sha, "after": time.time() + 120}))
-        if not eligible(sha):
-            print(f"Waiting for successful main CI: {sha}")
+        bundle = eligible(sha)
+        if not bundle:
+            print(f"Waiting for verified main CI artifact: {sha}")
             return
-        if not target.exists():
-            with tempfile.TemporaryDirectory(prefix=".staging-", dir=releases) as temp:
-                staging = Path(temp)
-                extract_static(get(sha, raw=True), staging)
-                (staging / "version.json").write_text(json.dumps({"commit": sha}) + "\n")
-                staging.chmod(0o755)
-                staging.rename(target)
-        # A newer merge or rerun during download must not publish this result.
-        if head() != sha or not eligible(sha):
-            print("main or CI changed; leaving current deployment unchanged")
-            return
-        previous = current.resolve() if current.is_symlink() else None
+        with tempfile.TemporaryDirectory(prefix=".staging-", dir=releases) as temp:
+            staging = Path(temp)
+            files = extract_static(download(bundle), staging)
+            files["version.json"] = (json.dumps(bundle) + "\n").encode()
+            (staging / "version.json").write_bytes(files["version.json"])
+            if eligible(sha) != bundle or head() != sha:
+                print("main, CI or artifact changed; keeping current release")
+                return
+            target = releases / f"{sha}-{bundle['artifact']}-{staging.name.removeprefix('.staging-')}"
+            staging.chmod(0o755)
+            staging.rename(target)
         pending = ROOT / ".current-next"
         pending.unlink(missing_ok=True)
         pending.symlink_to(target)
         pending.replace(current)
         try:
-            with urllib.request.urlopen("http://127.0.0.1:4096/version.json", timeout=10) as r:
-                if json.load(r)["commit"] != sha:
-                    raise ValueError("HTTP deployment check failed")
-            with urllib.request.urlopen("http://127.0.0.1:4096/", timeout=10) as r:
-                if r.status != 200:
-                    raise ValueError("HTTP index check failed")
+            check_http(files)
         except Exception:
             if previous is not None:
                 pending.symlink_to(previous)
