@@ -1,3 +1,4 @@
+import { demoProject } from "../../src/demo-project.js";
 import { test, expect } from "@playwright/test";
 const store = "fantasyperf.project.v1";
 async function saved(page) {
@@ -285,7 +286,6 @@ test("右键退出元件预览、锡线和两种跳线工具，仅取消未完�
 test("已验证的 555 示例保留完整设计，两个清单入口均不导出锡线", async ({
   page,
 }) => {
-  const { demoProject } = await import("../../src/core.js");
   const { readFile } = await import("node:fs/promises");
   const example = demoProject(),
     errors = [];
@@ -487,7 +487,6 @@ test("取消绘制不落盘，自定义元件可建立并重开", async ({ page 
 });
 
 test("并排框选能跨面整体移动，元件单独移动时线路不变", async ({ page }) => {
-  const { demoProject } = await import("../../src/core.js");
   const example = demoProject();
   // 示例占满板边，验收时留出整体移动空间，参考图不遮挡框选。
   Object.assign(example.board, { cols: 12, rows: 10 });
@@ -887,7 +886,7 @@ test("旧版本项目文件导入时自动升级，不兼容版本被拒绝", as
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/");
-  const { demoProject, FORMAT_VERSION } = await import("../../src/core.js");
+  const { FORMAT_VERSION } = await import("../../src/core.js");
   const storedOf = () =>
     page.evaluate((key) => JSON.parse(localStorage.getItem(key)), store);
   const open = (name, project) =>
@@ -1059,7 +1058,6 @@ test("手机只读打开、详情、平移缩放及编辑隔离", async ({
   expect(
     await page.evaluate(() => localStorage.getItem("fantasyperf.project.v1")),
   ).toBeNull();
-  const { demoProject } = await import("../../src/core.js");
   const imported = demoProject();
   imported.name = "验收项目";
   const png = await page.evaluate(() => {

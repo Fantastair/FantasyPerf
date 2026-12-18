@@ -6,9 +6,10 @@ export function terminals(project) {
     object.pins.map((pin, index) => ({ object, pin, index, point: pinPosition(object, pin) })),
   );
 }
-export function declarationStatus(project) {
-  const pins = terminals(project), undeclared = pins.filter((t) => !t.pin.net && !t.pin.nc);
-  return { total: pins.length, undeclared, enabled: pins.length > 0 && undeclared.length === 0 };
+export function declarationStatus(project, pins = terminals(project)) {
+  const undeclared = pins.filter((t) => !t.pin.net && !t.pin.nc);
+  return { total: pins.length, undeclared, enabled: pins.length > undeclared.length,
+    complete: pins.length > 0 && undeclared.length === 0 };
 }
 export function defaultShell(o) {
   const xs = o.pins.map((p) => p.x), ys = o.pins.map((p) => p.y);
@@ -64,12 +65,13 @@ function occupancy(project) {
   return cells;
 }
 // Reports are bounded for the UI. accept lets an operation stop at its first new conflict.
-export function collisionIssues(project, { limit = 200, accept = () => true } = {}) {
+export function collisionIssues(project, { limit = 200, accept = () => true, includeHoles = true } = {}) {
   const issues = [];
   const add = (issue) => { if (accept(issue)) issues.push({ severity: "error", ...issue }); return issues.length >= limit; };
-  const names = new Map(project.objects.map((o) => [o.id, o.name || "未命名"]));
-  for (const [k, cell] of occupancy(project)) {
+  let names;
+  if (includeHoles) for (const [k, cell] of occupancy(project)) {
     if (cell.ids.size < 2) continue;
+    names ??= new Map(project.objects.map((o) => [o.id, o.name || "未命名"]));
     const ids = [...cell.ids];
     if (add({ kind: "hole", key: `hole:${k}`, ids, points: [cell.point],
       message: `${holeName(cell.point)} 插孔冲突：${ids.slice(0, 4).map((id) => names.get(id)).join("、")}` })) return issues;
@@ -96,11 +98,12 @@ export function collisionIssues(project, { limit = 200, accept = () => true } = 
   return issues;
 }
 export function firstNewCollision(before, after, { includeHoles = true } = {}) {
+  if (!includeHoles && !after.objects.some((o) => o.shell?.enabled && !o.ignoreCollision)) return null;
   const previous = new Map(before.objects.map((o) => [o.id, o]));
   const footprint = (o) => JSON.stringify([o.type, o.mounting, o.x, o.y, o.rotation,
     o.pins?.map((p) => [p.x, p.y]), o.points, !!o.ignoreCollision, o.shell?.enabled ? o.shell : null]);
   // Label / intent changes and pure deletions cannot create a physical conflict.
-  if (after.objects.every((o) => previous.has(o.id) && footprint(o) === footprint(previous.get(o.id)))) return null;
+  if (after.objects.every((o) => previous.get(o.id) === o || (previous.has(o.id) && footprint(o) === footprint(previous.get(o.id))))) return null;
   const cellsByObject = (p) => {
     const result = new Map();
     for (const [cell, { ids }] of occupancy(p)) for (const id of ids) {
@@ -129,8 +132,7 @@ export function firstNewCollision(before, after, { includeHoles = true } = {}) {
     return issue.kind === "shell" ? objectFace(a) === objectFace(b) && overlaps(shellBounds(a), shellBounds(b))
       : a.shell?.enabled && !!pathShellContact(b, shellBounds(a));
   };
-  return collisionIssues(after, { limit: 1, accept: (issue) =>
-    (includeHoles || issue.kind !== "hole") && !existed(issue) })[0] ?? null;
+  return collisionIssues(after, { limit: 1, includeHoles, accept: (issue) => !existed(issue) })[0] ?? null;
 }
 
 export function connectionGraph(project) {
@@ -193,10 +195,10 @@ export function pendingLogicalConnections(project) {
   return links;
 }
 
-export function analyzeConnections(project) {
-  const status = declarationStatus(project);
+export function analyzeConnections(project, pins = terminals(project)) {
+  const status = declarationStatus(project, pins);
   if (!status.enabled) return { ...status, errors: [], warnings: [] };
-  const pins = terminals(project), { root, touched } = connectionGraph(project);
+  const { root, touched } = connectionGraph(project);
   // Component pins, including SMD resistor/capacitor ends, are NEVER joined internally.
   const actual = new Map(), nets = new Map();
   for (const t of pins) {
@@ -216,12 +218,20 @@ export function analyzeConnections(project) {
   for (const [net, groups] of nets) {
     if (groups.size > 1) errors.push(issue("open", `连接组「${net}」漏接：分为 ${groups.size} 个实际连通部分`, [...groups.values()].flat()));
   }
-  for (const ts of actual.values()) {
+  const declaredIslands = new Set();
+  for (const [island, ts] of actual) {
+    if (!ts.some((t) => t.pin.net || t.pin.nc)) continue;
+    declaredIslands.add(island);
     const names = [...new Set(ts.map((t) => t.pin.net).filter(Boolean))];
     if (names.length > 1) errors.push(issue("short", `误短接：连接组 ${names.map((n) => `「${n}」`).join("、")} 实际相连`, ts));
-    for (const t of ts.filter((t) => t.pin.nc))
-      if (ts.length > 1) errors.push(issue("nc", `${t.object.name} 第 ${t.index + 1} 脚（NC）连接了其他引脚`, ts));
-    for (const t of ts.filter((t) => !t.pin.nc && ts.length === 1 && !touched.has(key(t.point))))
+    // All NC errors in one island highlight the same objects and points.
+    let ncGroup;
+    for (const t of ts) {
+      if (ts.length < 2 || !t.pin.nc) continue;
+      ncGroup ??= issue("nc", "", ts);
+      errors.push({ ...ncGroup, message: `${t.object.name} 第 ${t.index + 1} 脚（NC）连接了其他引脚` });
+    }
+    for (const t of ts.filter((t) => t.pin.net && ts.length === 1 && !touched.has(key(t.point))))
       warnings.push(issue("floating", `${t.object.name} 第 ${t.index + 1} 脚没有实际连线`, [t], "warning"));
   }
   // A wire end without another conductor or terminal at that hole is a dangling tail.
@@ -243,7 +253,8 @@ export function analyzeConnections(project) {
   }
   for (const o of project.objects.filter((o) => o.type === "wire"))
     for (const p of [o.points[0], o.points.at(-1)])
-      if (!pinCells.has(key(p)) && contacts.get(key(p))?.size === 1)
+      if (!pinCells.has(key(p)) && contacts.get(key(p))?.size === 1 &&
+          (status.complete || declaredIslands.has(root(key(p)))))
         warnings.push({ kind: "dangling", severity: "warning", ids: [o.id], points: [p], message: `${o.name} 在 ${holeName(p)} 的端点悬空` });
   return { ...status, errors, warnings };
 }

@@ -56,16 +56,54 @@ const DARK_COLORS = {
   "#078b7d": "#6ae1c1",
 };
 export const CELL = 28;
-let logicSignature = null, cachedLogicLinks = [];
-function logicalLinksFor(project) {
-  // Mouse movement and zoom redraw frequently; rebuild the tree only when connectivity changes.
-  const signature = JSON.stringify(project.objects.map((o) => o.type === "component"
-    ? [o.x, o.y, o.rotation, o.pins.filter((p) => p.net).map((p) => [p.x, p.y, p.net])]
-    : [o.type, o.points]));
-  if (signature !== logicSignature) {
-    cachedLogicLinks = pendingLogicalConnections(project); logicSignature = signature;
+// The holes form a repeating unit. Anchor it in board space so fractional
+// zoom, high-DPI screens and panning do not accumulate rounding errors.
+function drawGrid(ctx, board, { ox, oy, scale }, back, ink, dpr) {
+  const tile = document.createElement("canvas");
+  const size = Math.max(16, Math.ceil(scale * dpr));
+  tile.width = tile.height = size;
+  const g = tile.getContext("2d");
+  const zoom = scale / CELL, mid = scale / 2;
+  g.scale(size / scale, size / scale);
+  if (back)
+    circle(g, mid, mid, Math.min(mid - 0.4, Math.max(2.4, 4.8 * zoom)),
+      ink("#d0bb85"), ink("#bda66f"), 0.7);
+  circle(g, mid, mid, Math.max(1.2, 2.4 * zoom),
+    ink(back ? "#f7f5ee" : "#f7faf8"), ink(back ? "#ae985f" : "#bdcbc5"), 0.8);
+  const pattern = ctx.createPattern(tile, "repeat");
+  pattern.setTransform(new DOMMatrix().translate(ox - mid, oy - mid).scale(scale / size));
+  ctx.fillStyle = pattern;
+  ctx.fillRect(ox - mid, oy - mid, board.cols * scale, board.rows * scale);
+}
+
+// Compare segment bounds before computing intersections. The later wire
+// always bridges the earlier wire, independent of traversal or camera order.
+function wireBridges(objects) {
+  const segments = [], bridges = new Map();
+  objects.forEach((wire, order) => {
+    if (wire.type !== "wire") return;
+    for (let i = 1; i < wire.points.length; i++) {
+      const a = wire.points[i - 1], b = wire.points[i];
+      segments.push({ wire, order, i, a, b,
+        left: Math.min(a.x, b.x), right: Math.max(a.x, b.x),
+        top: Math.min(a.y, b.y), bottom: Math.max(a.y, b.y) });
+    }
+  });
+  segments.sort((a, b) => a.left - b.left);
+  for (let i = 0; i < segments.length; i++) {
+    const a = segments[i];
+    for (let j = i + 1; j < segments.length; j++) {
+      const b = segments[j];
+      if (b.left > a.right) break;
+      if (a.order === b.order || a.bottom < b.top || b.bottom < a.top) continue;
+      const upper = a.order > b.order ? a : b;
+      const cross = intersection(a.a, a.b, b.a, b.b);
+      if (!cross) continue;
+      if (!bridges.has(upper.wire)) bridges.set(upper.wire, []);
+      bridges.get(upper.wire).push({ cross, index: upper.i });
+    }
   }
-  return cachedLogicLinks;
+  return bridges;
 }
 export function viewsFor(width, height, view, stacked = false) {
   if (stacked) height = Math.max(100, height - 96);
@@ -111,10 +149,10 @@ export function fromScreen(p, board, view, camera, round = true) {
 }
 // Keep the visible target and the click radius identical, without overlapping adjacent pads.
 export const pinHitRadius = (camera) => Math.min(Math.max(10, 8 * camera.zoom), CELL * camera.zoom / 2);
-export function logicalPinAt(project, point, view, camera) {
+export function logicalPinAt(project, point, view, camera, pins = terminals(project)) {
   const radius = pinHitRadius(camera);
   let target = null, nearest = Infinity;
-  for (const terminal of terminals(project)) {
+  for (const terminal of pins) {
     const p = toScreen(terminal.point, project.board, view, camera);
     const distance = Math.hypot(p.x - point.x, p.y - point.y);
     if (distance <= radius && distance < nearest) { target = terminal; nearest = distance; }
@@ -202,7 +240,7 @@ export function drawScene(
   canvas,
   project,
   state,
-  { width, height, exporting = false } = {},
+  { width, height, exporting = false, cache = {} } = {},
 ) {
   // Print/export retains the light palette regardless of the workspace preference.
   const dark = !exporting && document.documentElement.dataset.theme === "dark";
@@ -226,9 +264,10 @@ export function drawScene(
     views = viewsFor(width, height, state.view, !exporting && state.readOnly),
     camera = state.camera;
   const diagnostics = !exporting && !state.readOnly;
-  const logicalLinks = diagnostics && (state.showLogic || state.tool === "logic") ? logicalLinksFor(project) : [];
-  const physical = diagnostics ? collisionIssues(state.placement
-    ? { ...project, objects: [...project.objects, state.placement] } : project) : [];
+  const logic = diagnostics && (state.showLogic || state.tool === "logic");
+  const logicalLinks = logic ? (cache.links ??= pendingLogicalConnections(project)) : [];
+  const physical = diagnostics ? (cache.issues ??= collisionIssues(state.placement
+    ? { ...project, objects: [...project.objects, state.placement] } : project)) : [];
   for (const v of views) {
     ctx.save();
     ctx.beginPath();
@@ -236,7 +275,7 @@ export function drawScene(
     ctx.clip();
     const t = transform(board, v, camera),
       s = t.scale,
-      to = (p) => toScreen(p, board, v, camera);
+      to = (p) => ({ x: t.ox + screenX(p.x, board.cols, v.face) * s, y: t.oy + p.y * s });
     const bx = t.ox - s * 0.7,
       by = t.oy - s * 0.7,
       bw = (board.cols + 0.4) * s,
@@ -252,36 +291,7 @@ export function drawScene(
     ctx.strokeStyle = v.face === "back" ? ink("#dedbce") : ink("#cfddd7");
     ctx.lineWidth = 1;
     ctx.stroke();
-    for (let x = 0; x < board.cols; x++)
-      for (let y = 0; y < board.rows; y++) {
-        const p = to({ x, y });
-        if (
-          p.x < v.x - 10 ||
-          p.x > v.x + v.w + 10 ||
-          p.y < -10 ||
-          p.y > height + 10
-        )
-          continue;
-        if (v.face === "back")
-          circle(
-            ctx,
-            p.x,
-            p.y,
-            Math.max(2.4, 4.8 * camera.zoom),
-            ink("#d0bb85"),
-            ink("#bda66f"),
-            0.7,
-          );
-        circle(
-          ctx,
-          p.x,
-          p.y,
-          Math.max(1.2, 2.4 * camera.zoom),
-          v.face === "back" ? ink("#f7f5ee") : ink("#f7faf8"),
-          v.face === "back" ? ink("#ae985f") : ink("#bdcbc5"),
-          0.8,
-        );
-      }
+    drawGrid(ctx, board, t, v.face === "back", ink, dpr);
     const step = camera.zoom < 0.5 ? 5 : 1;
     for (let x = 0; x < board.cols; x += step) {
       const p = to({ x, y: 0 });
@@ -424,39 +434,20 @@ export function drawScene(
         if (wire) {
           line(ctx, ps, o.color, 3.7 * camera.zoom); // Bridges are visual only; length always uses the original centerline.
           if (!ghost) {
-            for (const previous of project.objects) {
-              if (previous.id === o.id) break;
-              if (previous.type !== "wire") continue;
-              for (let i = 1; i < ps.length; i++) {
-                const a = ps[i - 1],
-                  b = ps[i];
-                const angle = Math.atan2(b.y - a.y, b.x - a.x);
-                for (let j = 1; j < previous.points.length; j++) {
-                  const cross = intersection(
-                    a,
-                    b,
-                    to(previous.points[j - 1]),
-                    to(previous.points[j]),
-                  );
-                  if (!cross) continue;
-                  ctx.save();
-                  ctx.translate(cross.x, cross.y);
-                  ctx.rotate(angle);
-                  ctx.fillStyle = ink("#e7eeeb");
-                  ctx.fillRect(
-                    -5 * camera.zoom,
-                    -5 * camera.zoom,
-                    10 * camera.zoom,
-                    10 * camera.zoom,
-                  );
-                  ctx.beginPath();
-                  ctx.arc(0, 0, 4 * camera.zoom, Math.PI, 0);
-                  ctx.strokeStyle = o.color;
-                  ctx.lineWidth = 3.7 * camera.zoom;
-                  ctx.stroke();
-                  ctx.restore();
-                }
-              }
+            cache.bridges ??= wireBridges(project.objects);
+            for (const { cross, index } of cache.bridges.get(o) ?? []) {
+              const p = to(cross), a = ps[index - 1], b = ps[index];
+              ctx.save();
+              ctx.translate(p.x, p.y);
+              ctx.rotate(Math.atan2(b.y - a.y, b.x - a.x));
+              ctx.fillStyle = ink("#e7eeeb");
+              ctx.fillRect(-5 * camera.zoom, -5 * camera.zoom, 10 * camera.zoom, 10 * camera.zoom);
+              ctx.beginPath();
+              ctx.arc(0, 0, 4 * camera.zoom, Math.PI, 0);
+              ctx.strokeStyle = o.color;
+              ctx.lineWidth = 3.7 * camera.zoom;
+              ctx.stroke();
+              ctx.restore();
             }
           }
           for (const p of [ps[0], ps.at(-1)]) {
@@ -543,8 +534,8 @@ export function drawScene(
         (a, b) => Number(b.type === "solder") - Number(a.type === "solder"),
       ))
       renderObject(o);
-    if (!exporting && !state.readOnly && (state.showLogic || state.tool === "logic")) {
-      for (const terminal of terminals(project)) {
+    if (logic) {
+      for (const terminal of cache.pins ??= terminals(project)) {
         const p = to(terminal.point);
         if (terminal.pin.nc) {
           line(ctx, [{ x: p.x - 5, y: p.y - 5 }, { x: p.x + 5, y: p.y + 5 }], "#9967bd", 1.5);

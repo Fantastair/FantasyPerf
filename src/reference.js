@@ -67,7 +67,7 @@ export function createReferenceLayer(
     restore.hidden = !ref || !ref.visible || !temporarilyHidden;
     layer.classList.toggle("selected", selected);
     if (!ref) {
-      img.removeAttribute("src");
+      if (img.hasAttribute("src")) img.removeAttribute("src");
       return;
     }
     if (img.getAttribute("src") !== ref.dataUrl) img.src = ref.dataUrl;
@@ -184,7 +184,7 @@ export function createReferenceLayer(
         notify("项目已切换，请在当前项目重新导入图片。");
         return;
       }
-      commit(() => {
+      const imported = commit(() => {
         temporarilyHidden = false;
         getProject().reference = {
           name: file.name.slice(0, 200),
@@ -198,8 +198,7 @@ export function createReferenceLayer(
           visible: true,
         };
       });
-      onSelect();
-      notify("已导入参考图，可拖动图片移动；右侧可调整大小与透明度。");
+      if (imported) onSelect();
     } catch (error) {
       notify("无法导入图片：" + error.message);
     } finally {
@@ -217,7 +216,7 @@ export function createReferenceLayer(
     const ref = getProject().reference;
     if (!ref) return;
     syncSource(ref);
-    root.innerHTML = `<h2 class="section-heading">原理图参考</h2><p class="reference-filename"></p><div class="field"><label for="reference-width">显示宽度 <span id="reference-width-value">${ref.width}</span> px</label><input id="reference-width" type="range" min="140" max="1000" step="10" value="${ref.width}"></div><div class="field"><label for="reference-opacity">透明度 <span id="reference-opacity-value">${Math.round(ref.opacity * 100)}</span>%</label><input id="reference-opacity" type="range" min="15" max="100" value="${Math.round(ref.opacity * 100)}"></div><label class="check"><input id="reference-visible" type="checkbox" ${ref.visible ? "checked" : ""}>显示参考图</label><p class="muted">拖动图片调整位置。参考图保持正向，独立于板面缩放和翻转。图片随项目自动保存及导出项目文件。</p><div class="row-actions"><button id="replace-reference">替换图片</button><button id="remove-reference" class="danger">移除</button></div>`;
+    root.innerHTML = `<h2 class="section-heading">原理图参考</h2><p class="reference-filename"></p><div class="field"><label for="reference-width">显示宽度 <span id="reference-width-value">${ref.width}</span> px</label><input id="reference-width" type="range" min="140" max="1000" step="10" value="${ref.width}"></div><div class="field"><label for="reference-opacity">透明度 <span id="reference-opacity-value">${Math.round(ref.opacity * 100)}</span>%</label><input id="reference-opacity" type="range" min="15" max="100" value="${Math.round(ref.opacity * 100)}"></div><label class="check"><input id="reference-visible" type="checkbox" ${ref.visible ? "checked" : ""}>显示参考图（随项目保存）</label><div class="row-actions"><button id="replace-reference">替换图片</button><button id="remove-reference" class="danger">移除</button></div>`;
     root.querySelector(".reference-filename").textContent = ref.name;
     const toggle = document.createElement("button");
     toggle.id = "reference-temporary-visibility";
@@ -226,10 +225,7 @@ export function createReferenceLayer(
     toggle.disabled = !ref.visible;
     toggle.onclick = () => setTemporarilyHidden(!temporarilyHidden);
     root.querySelector(".row-actions").before(toggle);
-    const hint = document.createElement("p");
-    hint.className = "muted";
-    hint.textContent = "临时隐藏后可在画布上恢复显示，刷新页面后恢复；临时隐藏不改变项目的显示设置。";
-    toggle.after(hint);
+    toggle.title = "仅本次查看生效";
     for (const [id, key, multiplier] of [
       ["width", "width", 1],
       ["opacity", "opacity", 0.01],
@@ -255,5 +251,10 @@ export function createReferenceLayer(
         getProject().reference = null;
       });
   }
-  return { render, properties, choose: () => input.click() };
+  function visibleBounds() {
+    const ref = getProject().reference;
+    syncSource(ref);
+    return ref?.visible && !temporarilyHidden ? layout(ref) : null;
+  }
+  return { render, properties, visibleBounds, choose: () => input.click() };
 }

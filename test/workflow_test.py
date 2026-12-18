@@ -37,6 +37,17 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn(unsafe, self.text)
         self.assertFalse((ROOT / '.gitea/workflows/ci.yml').exists())
 
+    def test_bundle_is_checked_and_uploaded_only_for_main_push(self):
+        checks = self.jobs["checks"]
+        self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'", checks)
+        self.assertIn("name: fantasyperf-dist-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}", checks)
+        self.assertIn("path: dist/", checks)
+        self.assertIn("if-no-files-found: error", checks)
+        self.assertRegex(checks, r"actions/upload-artifact@[0-9a-f]{40} ")
+        steps = ["npm run build", "build_contract.py", "FANTASYPERF_DIST", "actions/upload-artifact"]
+        indices = [checks.index(step) for step in steps]
+        self.assertEqual(indices, sorted(indices))
+
     def test_polling_service_is_unprivileged_and_independent_of_gitea(self):
         service = (ROOT / 'deploy/fantasyperf-deploy.service').read_text()
         timer = (ROOT / 'deploy/fantasyperf-deploy.timer').read_text()

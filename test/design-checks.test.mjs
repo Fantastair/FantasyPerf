@@ -66,13 +66,27 @@ test("焊盘面锡线穿过已启用贴片外壳被检测，端子接线允许",
   assert.equal(collisionIssues(project(smd, solder("s", [{ x: 2, y: 3 }, { x: 3, y: 3 }]))).length, 0);
   smd.ignoreCollision = true; assert.equal(collisionIssues(project(smd, crossing)).length, 0);
 });
-test("全部引脚明确才检查连接，NC 标签文字不等同于 NC 声明", () => {
+test("部分声明即时校验，NC 标签文字不等同于 NC 声明", () => {
   const p = project(component("a", 2, 2), component("b", 6, 2, [{ x: 0, y: 0, label: "NC" }]));
   const result = analyzeConnections(p);
-  assert.equal(result.enabled, false); assert.equal(result.undeclared.length, 1); assert.deepEqual(result.errors, []);
+  assert.equal(result.enabled, true);
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.warnings.map((w) => w.ids), [["a"]]);
+  assert.equal(result.undeclared.length, 1); assert.deepEqual(result.errors, []);
   p.objects[1].pins[0].nc = true;
-  assert.equal(analyzeConnections(p).enabled, true);
+  assert.equal(analyzeConnections(p).complete, true);
   assert.equal(declarationStatus(newProject()).enabled, false);
+});
+test("部分声明时 NC 仍不得接入未知引脚，仅报告已声明部分的悬空端点", () => {
+  const p = project(component("a", 2, 2, [{ x: 0, y: 0, nc: true }]),
+    component("b", 3, 2, [{ x: 0, y: 0 }]), solder("s", [{ x: 2, y: 2 }, { x: 3, y: 2 }]),
+    wire("free", [{ x: 1, y: 1 }, { x: 5, y: 1 }]),
+    wire("tail", [{ x: 3, y: 2 }, { x: 6, y: 2 }]));
+  assert.deepEqual(kinds(p), ["nc"]);
+  assert.deepEqual(analyzeConnections(p).warnings.map((w) => w.ids), [["tail"]]);
+  delete p.objects[0].pins[0].nc;
+  assert.equal(analyzeConnections(p).enabled, false);
+  assert.deepEqual(analyzeConnections(p).warnings, []);
 });
 test("锡线沿途焊盘、T 接、交叉及重叠形成同一实际网络", () => {
   const p = project(component("a", 1, 3), component("b", 3, 3), component("c", 5, 5),
@@ -194,7 +208,7 @@ test("半格折点编辑保留真实插孔端点，自动补齐直角连接且�
 test("逻辑显示按实际连通部分合并，局部连接隐藏局部虚线，完整声明不是前提", () => {
   const p = project(component("a", 2, 2), component("b", 6, 2), component("c", 9, 2),
     component("unknown", 2, 9, [{ x: 0, y: 0, label: "" }]));
-  assert.equal(declarationStatus(p).enabled, false);
+  assert.deepEqual(kinds(p), ["open"]);
   assert.equal(pendingLogicalConnections(p).length, 2);
   p.objects.push(solder("s", [{ x: 2, y: 2 }, { x: 6, y: 2 }]));
   assert.deepEqual(pendingLogicalConnections(p), [{ net: "A", from: { x: 6, y: 2 }, to: { x: 9, y: 2 } }]);

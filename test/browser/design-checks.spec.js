@@ -142,7 +142,7 @@ test("画布逻辑连接与 NC 完整声明后检查漏接、通过和 NC 错接
   await expect(page.locator("#connection-status")).toContainText("全部通过");
   await choose(page, 7.5, 3); await page.locator("#pin-intent-1").selectOption("unknown");
   await page.locator('[data-panel="checks"]').click();
-  await expect(page.locator("#connection-status")).toContainText("尚有 1 / 4 个引脚未声明");
+  await expect(page.locator("#connection-status")).toContainText("已校验 3 / 4 个引脚");
 });
 
 test("碰撞豁免不豁免误短接；复制与元件文件不沿用原板连接组", async ({ page }) => {
@@ -162,7 +162,9 @@ test("碰撞豁免不豁免误短接；复制与元件文件不沿用原板连�
   await page.locator('[data-action="duplicate"]').click();
   expect((await saved(page)).objects[2].pins[0].net).toBeUndefined();
   await page.locator('[data-panel="checks"]').click();
-  await expect(page.locator("#connection-status")).toContainText("未开启");
+  await expect(page.locator("#connection-status")).toContainText("已校验 2 / 3");
+  await expect(page.locator("#check-issues")).toContainText("误短接");
+  await expect(page.locator("[data-undeclared]")).toHaveCount(1);
 });
 
 test("跨面逻辑连接合并两组，撤销恢复原分组", async ({ page }) => {
@@ -336,10 +338,13 @@ test("实际连接后逻辑线逐段隐藏，删除线路与撤销恢复显示�
   await expect.poll(() => page.evaluate(() => window.logicStrokes)).toBe(1);
   await drawSolder(page, [[8, 3], [12, 3]]);
   await expect.poll(() => page.evaluate(() => window.logicStrokes)).toBe(0);
-  await expect(page.locator("#connection-status")).toContainText("未开启");
+  await expect(page.locator("#connection-status")).toContainText("已校验 3 / 4");
+  await expect(page.locator("#connection-status")).not.toContainText("全部通过");
   await page.locator("#board").focus(); await page.keyboard.press("Delete");
   await expect.poll(() => page.evaluate(() => window.logicStrokes)).toBe(1);
+  await expect(page.locator("#check-issues")).toContainText("漏接");
   await page.keyboard.press("Control+z");
+  await expect(page.locator("#check-issues")).toBeEmpty();
   await expect.poll(() => page.evaluate(() => window.logicStrokes)).toBe(0);
   expect((await saved(page)).objects.slice(0, 3).map((o) => o.pins[0].net)).toEqual(["N1", "N1", "N1"]);
   await page.screenshot({ path: testInfo.outputPath("connected-logic-hidden.png") });

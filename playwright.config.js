@@ -1,4 +1,5 @@
 import { defineConfig } from "@playwright/test";
+const built = process.env.FANTASYPERF_DIST === "1";
 export default defineConfig({
   testDir: "./test/browser",
   timeout: 30000,
@@ -15,9 +16,9 @@ export default defineConfig({
     headless: true,
   },
   webServer: {
-    command: "npm run dev",
+    command: built ? "cd dist && node ../scripts/serve.mjs" : "npm run dev",
     url: "http://127.0.0.1:5173",
-    reuseExistingServer: true,
+    reuseExistingServer: !built,
   },
   reporter: "list",
 });

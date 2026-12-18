@@ -1,7 +1,7 @@
-import demoData from "./demo-project.js";
 import { designAttributes, pinIntent } from "./design-data.js";
 
 export const PITCH = 2.54;
+export const MAX_OBJECTS = 3000, MAX_POINTS = 2000, MAX_PINS = 256;
 export const FORMAT = "FantasyPerf";
 // 项目数据格式使用三段式版本：
 //   大版本：数据含义不兼容的重构，正常情况下保持稳定；
@@ -9,7 +9,7 @@ export const FORMAT = "FantasyPerf";
 //   小版本：仅修复，不改变数据含义，同中版本内互相兼容。
 export const FORMAT_VERSION = "1.4.0";
 // 生成文件的工具版本，与 package.json 保持一致（由单元测试看住）。
-export const APP_VERSION = "1.4.1";
+export const APP_VERSION = "1.4.2";
 export const VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)$/;
 // 早期的整数版本号：1 等同于 1.0.0；2 是引入 meta 的那次改动，等同于 1.1.0。
 const LEGACY_VERSIONS = { 1: "1.0.0", 2: "1.1.0" };
@@ -174,15 +174,16 @@ export function objectPoints(o) {
     : o.points;
 }
 export function bounds(objects) {
-  const ps = objects.flatMap(objectPoints);
-  return ps.length
-    ? {
-        minX: Math.min(...ps.map((p) => p.x)),
-        maxX: Math.max(...ps.map((p) => p.x)),
-        minY: Math.min(...ps.map((p) => p.y)),
-        maxY: Math.max(...ps.map((p) => p.y)),
-      }
-    : null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const o of objects) {
+    for (const { x, y } of objectPoints(o)) {
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y);
+    }
+  }
+  return minX === Infinity ? null : { minX, minY, maxX, maxY };
 }
 export function inBoard(p, board) {
   return p.x >= 0 && p.y >= 0 && p.x <= board.cols - 1 && p.y <= board.rows - 1;
@@ -319,7 +320,11 @@ export class History {
     this.limit = limit;
   }
   push(project) {
-    this.past.push(clone(project));
+    this.pushSnapshot(clone(project));
+  }
+  // The caller transfers ownership of an already detached snapshot.
+  pushSnapshot(snapshot) {
+    this.past.push(snapshot);
     if (this.past.length > this.limit) this.past.shift();
     this.future = [];
   }
@@ -354,9 +359,6 @@ export function regularPins(kind, count = 8, spacing = 1, gap = 3) {
         };
   });
 }
-export function demoProject() {
-  return validateProject(demoData);
-}
 export function validateProject(raw) {
   const data = upgradeProject(raw);
   const fail = (m) => {
@@ -380,7 +382,7 @@ export function validateProject(raw) {
     !num(data.defaults.end, 0, 1000)
   )
     fail("默认余量无效");
-  if (!Array.isArray(data.objects) || data.objects.length > 3000)
+  if (!Array.isArray(data.objects) || data.objects.length > MAX_OBJECTS)
     fail("对象数量超过 3000 或数据损坏");
   const ids = new Set();
   const result = newProject(data.board.cols, data.board.rows, data.name);
@@ -441,7 +443,7 @@ export function validateProject(raw) {
         ![0, 90, 180, 270].includes(o.rotation) ||
         !Array.isArray(o.pins) ||
         !o.pins.length ||
-        o.pins.length > 256
+        o.pins.length > MAX_PINS
       )
         fail("元件引脚或位置无效");
       const coords = new Set(), pinIds = new Set();
@@ -499,7 +501,7 @@ export function validateProject(raw) {
       if (
         !Array.isArray(o.points) ||
         o.points.length < 2 ||
-        o.points.length > 2000 ||
+        o.points.length > MAX_POINTS ||
         !o.points.every((p) => p && num(p.x, 0, 99) && num(p.y, 0, 99) &&
           (o.type === "wire" && o.mode === "orthogonal"
             ? Number.isInteger(p.x * 2) && Number.isInteger(p.y * 2)

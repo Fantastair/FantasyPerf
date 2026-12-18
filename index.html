@@ -17,13 +17,13 @@
   </head>
   <body>
     <header class="header">
-      <a class="brand" href="./" aria-label="FantasyPerf 首页"
-        ><span class="brand-icon">⠿</span
-        ><span
-          >Fantasy<span class="brand-light">Perf</span
-          ><small><span class="brand-tagline">洞洞板工作台 · </span><span id="app-version"></span></small></span
-        ></a
-      >
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M9 9v14h14" fill="none" stroke="currentColor" stroke-width="2"/>
+          <g fill="currentColor"><circle cx="9" cy="9" r="2.6"/><circle cx="23" cy="9" r="2.6"/><circle cx="9" cy="23" r="2.6"/><circle cx="23" cy="23" r="2.6"/></g>
+        </svg>
+        <span>Fantasy<span class="brand-light">Perf</span><small id="app-version"></small></span>
+      </div>
       <input
         id="project-name"
         aria-label="项目名称"
@@ -32,20 +32,22 @@
       />
       <div class="history" role="group" aria-label="编辑历史">
         <button data-action="undo" title="撤销 · Ctrl / ⌘ Z" aria-label="撤销">
-          ↶</button
-        ><button
-          data-action="redo"
-          title="重做 · Ctrl / ⌘ Shift Z"
-          aria-label="重做"
-        >
-          ↷</button
-        >
+          <svg viewBox="0 0 24 24"><path d="M9 5 4 10l5 5M4 10h10a6 6 0 0 1 6 6v2"/></svg>
+        </button>
+        <button data-action="redo" title="重做 · Ctrl / ⌘ Shift Z" aria-label="重做">
+          <svg viewBox="0 0 24 24"><path d="m15 5 5 5-5 5m5-5H10a6 6 0 0 0-6 6v2"/></svg>
+        </button>
       </div>
       <div class="segmented" role="group" aria-label="板面视图">
-        <button data-view="front" class="active">
-          元件面 <small>正面</small></button
-        ><button data-view="back">焊盘面 <small>背面</small></button
-        ><button data-view="split">并排核对</button>
+        <button data-view="front" class="active" title="正面 · A1 在左上">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9v6h8"/><circle cx="8" cy="9" r="1"/></svg>元件面
+        </button>
+        <button data-view="back" title="背面 · A1 在右上">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M16 9v6H8"/><circle cx="16" cy="9" r="1"/></svg>焊盘面
+        </button>
+        <button data-view="split" title="两面同步对照">
+          <svg viewBox="0 0 24 24"><rect x="2" y="4" width="8" height="16" rx="2"/><rect x="14" y="4" width="8" height="16" rx="2"/></svg><span id="split-label">并排核对</span>
+        </button>
       </div>
       <nav class="file-actions" aria-label="项目操作">
         <select id="theme-mode" aria-label="外观模式" title="外观模式">
@@ -55,71 +57,55 @@
         </select>
         <button data-action="new">新建</button
         ><button data-action="open">打开</button
-        ><button data-action="export" class="primary">导出 ↗</button>
-        <button data-action="help" class="help-button" title="操作指南" aria-label="操作指南">?</button>
+        ><button data-action="export" class="primary">导出 <svg viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 14v6h16v-6"/></svg></button>
+        <button data-action="help" class="help-button" title="操作指南" aria-label="操作指南"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4.5 2.6Q12 12.5 12 14m0 2.5v.1"/></svg></button>
       </nav>
     </header>
     <main class="workspace">
       <aside class="tools" aria-label="绘图工具">
-        <button data-tool="select" class="tool active" title="选择 · V">
-          <span>↖</span>选择<kbd>V</kbd>
+        <button data-tool="select" class="tool" title="选择 · V">
+          <svg viewBox="0 0 24 24"><path d="m5 3 15 10-7 1-3 7z"/></svg>选择<kbd aria-hidden="true">V</kbd>
         </button>
-        <button data-tool="component" class="tool" title="放置元件 · C">
-          <span>▦</span>元件<kbd>C</kbd>
+        <button data-tool="component" class="tool" title="元件 · C">
+          <svg viewBox="0 0 24 24"><rect x="7" y="4" width="10" height="16" rx="2"/><path d="M4 7h3m-3 5h3m-3 5h3M17 7h3m-3 5h3m-3 5h3M10 7h.1"/></svg>元件<kbd aria-hidden="true">C</kbd>
         </button>
-        <button data-tool="solder" class="tool" title="焊盘面锡线 · S">
-          <span>⌁</span>锡线<kbd>S</kbd>
+        <button data-action="smd" class="tool" title="放置焊盘面贴片电阻 / 电容">
+          <svg viewBox="0 0 24 24"><g transform="rotate(-35 12 12)"><rect x="3" y="8" width="18" height="8" rx="1.5"/><path d="M7 8v8m10-8v8"/></g></svg>贴片
         </button>
-        <button data-tool="wire" class="tool" title="元件面跳线 · W">
-          <span>⌒</span>跳线<kbd>W</kbd>
+        <button data-tool="solder" class="tool" title="锡线 · S">
+          <svg viewBox="0 0 24 24"><circle cx="5" cy="17" r="2"/><circle cx="19" cy="6" r="2"/><path d="M7 17h5V6h5"/></svg>锡线<kbd aria-hidden="true">S</kbd>
         </button>
-        <button data-tool="logic" class="tool" title="逻辑连接 · L"><span>⋯</span>逻辑<kbd>L</kbd></button>
-        <button class="tool" data-action="reference" title="导入原理图图片">
-          <span>▧</span>参考图
+        <button data-tool="wire" class="tool" title="跳线 · W">
+          <svg viewBox="0 0 24 24"><circle cx="4" cy="17" r="2"/><circle cx="20" cy="17" r="2"/><path d="M4 15C4 2 20 2 20 15"/></svg>跳线<kbd aria-hidden="true">W</kbd>
         </button>
-        <button
-          class="tool"
-          data-action="smd"
-          title="放置焊盘面贴片电阻 / 电容"
-        >
-          <span>▰</span>贴片
+        <button data-tool="logic" class="tool" title="逻辑 · L">
+          <svg viewBox="0 0 24 24"><circle cx="5" cy="17" r="2.5"/><circle cx="19" cy="6" r="2.5"/><path stroke-dasharray="2 3" d="m8 15 9-7"/></svg>逻辑<kbd aria-hidden="true">L</kbd>
+        </button>
+        <button data-action="reference" class="tool" title="原理图参考">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg>参考图
         </button>
         <div class="tools-bottom">
-          <button data-action="fit" title="适合窗口 · F" aria-label="适合窗口">
-            ⛶</button
-          ><button
-            data-action="demo"
-            title="打开示例项目"
-            aria-label="打开示例项目"
-          >
-            ◈
+          <button data-action="fit" class="tool" title="适合窗口 · F">
+            <svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>适配
+          </button>
+          <button data-action="demo" class="tool" title="打开示例项目">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h6v6h6v6M15 3v6h6"/><circle cx="9" cy="9" r="1"/><circle cx="15" cy="15" r="1"/></svg>示例
           </button>
         </div>
       </aside>
       <section class="stage" aria-label="洞洞板编辑画布">
         <div class="stage-top">
-          <span class="view-badge" id="view-label" hidden>正面 · 元件面</span
-          ><span id="mode-options"></span
-          ><span class="stage-note" id="stage-note"
-            >左右翻板，孔位编号保持不变</span
-          >
+          <select id="wire-mode" aria-label="跳线模式" hidden>
+            <option value="direct">直连跳线</option>
+            <option value="orthogonal">直角跳线</option>
+          </select>
         </div>
         <canvas
           id="board"
           tabindex="0"
           aria-label="洞洞板画布。使用左侧工具添加元件和线路，操作指南提供键盘快捷键。"
         ></canvas>
-        <div class="empty-tip" id="empty-tip">
-          <span class="eyebrow">从一组引脚开始</span>
-          <h1>让每个连接，落在对的孔位。</h1>
-          <p>放置元件，标好引脚，再安排锡线与跳线。</p>
-          <button data-tool="component" class="primary">
-            ＋ 放置第一个元件</button
-          ><button data-action="demo">查看示例</button>
-        </div>
         <div class="viewer-welcome" id="viewer-welcome" hidden>
-          <h1>查看布线图</h1>
-          <p>打开电脑导出的项目文件，单指拖动、双指缩放。</p>
           <button data-action="open" class="primary">打开项目</button
           ><button data-action="viewer-demo">查看示例</button>
         </div>
@@ -129,10 +115,10 @@
           ><button data-action="viewer-reference">参考图</button>
         </div>
         <div class="canvas-bottom">
-          <span id="selection-hint">孔距 2.54 mm</span>
+          <span id="selection-hint"></span>
           <div class="zoom-controls">
             <button data-action="zoom-out" aria-label="缩小">−</button
-            ><button data-action="fit" id="zoom-label">100%</button
+            ><button data-action="fit" id="zoom-label" title="适合窗口 · F">100%</button
             ><button data-action="zoom-in" aria-label="放大">＋</button>
           </div>
         </div>
@@ -153,22 +139,17 @@
           <button data-panel="checks">校验 <span id="check-count"></span></button>
         </div>
         <div id="inspector-content"></div>
-        <div class="panel-foot">
-          <span class="tiny-board">▦</span>
-          <div>
-            自由布局，按孔位连接<small>线路不会跟随单独移动的元件</small>
-          </div>
-        </div>
       </aside>
     </main>
     <footer>
+      <span id="view-label" hidden></span>
       <span class="status-dot"></span><span id="status-face">元件面</span
       ><span class="footer-divider">/</span><span id="hole-position">—</span
       ><span id="summary">30 × 20 孔 · 2.54 mm</span>
-      <span id="status-hint">点击选择 · 拖动框选 · 空格拖动平移</span
+      <span id="status-hint"></span
       ><span id="save-status" class="save-status" role="status">本机自动保存</span>
     </footer>
-    <dialog id="modal"><div id="modal-content"></div></dialog>
+    <dialog id="modal" aria-labelledby="dialog-title"><div id="modal-content"></div></dialog>
     <input
       type="file"
       id="file-input"

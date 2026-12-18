@@ -30,6 +30,18 @@ jobs:
       - run: npm test
       - run: python3 -m unittest discover -s test -p '*_test.py'
       - run: npm run build
+      - run: python3 -m unittest discover -s test -p 'build_contract.py'
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test --project=chromium --grep '快捷键打开元件库|鼠标窄窗|手机只读|完整验收|碰撞豁免不豁免'
+        env:
+          FANTASYPERF_DIST: "1"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: fantasyperf-dist-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
 
   browser:
     name: browser (${{ matrix.browser }}, ${{ matrix.shard }}/2)
